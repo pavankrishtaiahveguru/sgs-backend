@@ -39,10 +39,13 @@ after(async () => {
 test("health endpoint returns the API status response", async () => {
   const response = await fetch(`${baseUrl}/api/health`);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    success: true,
-    message: "Shringar General Store API is running",
-  });
+  const body = await response.json();
+  assert.equal(body.success, true);
+  assert.equal(body.message, "Shringar General Store API is running");
+  assert.equal(body.status, "ok");
+  assert.equal(typeof body.database.configured, "boolean");
+  assert.equal(body.database.status, "not_checked");
+  assert.equal(JSON.stringify(body).includes("postgres"), false);
 
   test("CORS allows the production frontend origin and handles preflight", async () => {
     const response = await fetch(`${baseUrl}/api/categories`, {

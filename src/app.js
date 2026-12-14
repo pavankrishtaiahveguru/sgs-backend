@@ -5,6 +5,7 @@ const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
 const { env } = require("./config/env");
+const pool = require("./config/database");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
 const authMiddleware = require("./middlewares/authMiddleware");
@@ -104,18 +105,44 @@ app.use("/uploads", (request, response, next) => {
   uploadedImages(request, response, next);
 });
 
-app.get("/api/health", (_request, response) => {
+// Health never depends on PostgreSQL. The function is considered healthy if it
+// can respond; database state is reported separately. Pass ?check=db to run a
+// bounded connectivity probe. No credentials or error details are returned.
+async function healthHandler(request, response) {
+  const databaseConfigured = Boolean(env.databaseUrl);
+  const database = {
+    configured: databaseConfigured,
+    status: databaseConfigured ? "not_checked" : "not_configured",
+  };
+  if (databaseConfigured && request.query.check === "db") {
+    let timer;
+    try {
+      await Promise.race([
+        pool.query("SELECT 1"),
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("timeout")), 3000);
+        }),
+      ]);
+      database.status = "ok";
+    } catch {
+      database.status = "unavailable";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  response.set("Cache-Control", "no-store");
   response.status(200).json({
     success: true,
     message: "Shringar General Store API is running",
+    status: "ok",
+    runtime: process.env.VERCEL ? "vercel" : "node",
+    environment: env.nodeEnv || "unset",
+    timestamp: new Date().toISOString(),
+    database,
   });
-});
-app.get("/health", (_request, response) => {
-  response.status(200).json({
-    success: true,
-    message: "Shringar General Store API is running",
-  });
-});
+}
+app.get("/api/health", healthHandler);
+app.get("/health", healthHandler);
 
 app.use("/api/auth", authRoutes);
 app.use("/auth", authRoutes);
