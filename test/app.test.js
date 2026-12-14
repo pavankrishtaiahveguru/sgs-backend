@@ -43,6 +43,42 @@ test("health endpoint returns the API status response", async () => {
     success: true,
     message: "Shringar General Store API is running",
   });
+
+  test("CORS allows the production frontend origin and handles preflight", async () => {
+    const response = await fetch(`${baseUrl}/api/categories`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "https://shringar-general-store.vercel.app",
+        "access-control-request-method": "GET",
+      },
+    });
+    assert.equal(response.status, 204);
+    assert.equal(
+      response.headers.get("access-control-allow-origin"),
+      "https://shringar-general-store.vercel.app",
+    );
+    assert.equal(
+      response.headers.get("access-control-allow-credentials"),
+      "true",
+    );
+  });
+
+  test("CORS rejects untrusted origins", async () => {
+    const response = await fetch(`${baseUrl}/api/categories`, {
+      headers: { origin: "https://untrusted.example" },
+    });
+    assert.equal(
+      response.headers.get("access-control-allow-origin"),
+      null,
+    );
+  });
+
+  test("non-API public route aliases remain reachable", async () => {
+    const meResponse = await fetch(`${baseUrl}/auth/me`);
+    assert.equal(meResponse.status, 401);
+    const healthResponse = await fetch(`${baseUrl}/health`);
+    assert.equal(healthResponse.status, 200);
+  });
 });
 
 test("serves generated uploaded images without directory listings", async () => {

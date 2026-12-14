@@ -1,4 +1,5 @@
 const express = require("express");
+const { randomUUID } = require("node:crypto");
 const cookieParser = require("cookie-parser");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -35,18 +36,37 @@ const app = express();
 
 app.disable("x-powered-by");
 app.use(helmet());
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin || env.frontendUrls.includes(origin)) {
-        callback(null, true);
-        return;
-      }
-      callback(new Error("Origin is not allowed by CORS."));
-    },
-    credentials: true,
-  }),
-);
+app.use((request, response, next) => {
+  request.requestId = request.get("x-request-id") || randomUUID();
+  response.set("x-request-id", request.requestId);
+  next();
+});
+
+const allowedOrigins = new Set([
+  ...env.frontendUrls,
+  ...env.corsAllowedOrigins,
+]);
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.has(origin)) {
+      callback(null, true);
+      return;
+    }
+    callback(null, false);
+  },
+  credentials: true,
+  methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-Requested-With",
+    "X-Guest-Order-Token",
+    "X-Request-Id",
+  ],
+  exposedHeaders: ["X-Request-Id"],
+};
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
 app.post(
   "/api/payments/razorpay/webhook",
   express.raw({ type: "application/json", limit: "1mb" }),
@@ -90,11 +110,25 @@ app.get("/api/health", (_request, response) => {
     message: "Shringar General Store API is running",
   });
 });
+app.get("/health", (_request, response) => {
+  response.status(200).json({
+    success: true,
+    message: "Shringar General Store API is running",
+  });
+});
 
 app.use("/api/auth", authRoutes);
+app.use("/auth", authRoutes);
 app.use("/api/guest", guestRoutes);
+app.use("/guest", guestRoutes);
 app.use(
   "/api/customer",
+  authMiddleware,
+  customerMiddleware,
+  customerRoutes,
+);
+app.use(
+  "/customer",
   authMiddleware,
   customerMiddleware,
   customerRoutes,
@@ -105,12 +139,24 @@ app.use(
   customerMiddleware,
   paymentRoutes,
 );
+app.use(
+  "/payments",
+  authMiddleware,
+  customerMiddleware,
+  paymentRoutes,
+);
 app.use("/api/admin/auth", adminAuthRoutes);
+app.use("/admin/auth", adminAuthRoutes);
 app.use("/api/categories", categoryRoutes);
+app.use("/categories", categoryRoutes);
 app.use("/api/products", productRoutes);
+app.use("/products", productRoutes);
 app.use("/api/banners", bannerRoutes);
+app.use("/banners", bannerRoutes);
 app.use("/api/instagram-reels", reelRoutes);
+app.use("/instagram-reels", reelRoutes);
 app.use("/api/reviews", reviewRoutes);
+app.use("/reviews", reviewRoutes);
 app.use(
   "/api/admin/reviews",
   authMiddleware,

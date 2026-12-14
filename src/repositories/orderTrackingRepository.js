@@ -28,6 +28,10 @@ async function getTrackingDetails(orderId, { admin = false } = {}) {
               s.latest_status_type, s.latest_status, s.latest_location,
               s.latest_event_timestamp,
               s.latest_exception_message, s.last_error,
+              s.package_weight_kg, s.package_length_cm,
+              s.package_width_cm, s.package_height_cm,
+              s.chargeable_weight_kg, s.label_file_path,
+              s.cancellation_status, s.cancelled_at,
               s.updated_at,
               (
                 s.creation_status = 'UNKNOWN' OR (

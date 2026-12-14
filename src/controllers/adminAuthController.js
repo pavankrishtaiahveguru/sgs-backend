@@ -6,7 +6,7 @@ const { env } = require("../config/env");
 const cookieOptions = {
   httpOnly: true,
   secure: env.cookieSecure || env.nodeEnv === "production",
-  sameSite: "lax",
+  sameSite: env.nodeEnv === "production" ? "none" : "lax",
   path: "/",
 };
 

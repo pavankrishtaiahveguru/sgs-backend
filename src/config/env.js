@@ -3,11 +3,7 @@ const path = require("node:path");
 
 const backendEnvPath = path.resolve(__dirname, "../../.env");
 const backendRoot = path.resolve(__dirname, "../..");
-const envFile = dotenv.config({ path: backendEnvPath, override: true });
-
-if (envFile.error) {
-  throw new Error("Unable to load the backend .env file.", { cause: envFile.error });
-}
+dotenv.config({ path: backendEnvPath, override: false });
 
 const env = {
   nodeEnv: process.env.NODE_ENV,
@@ -16,10 +12,26 @@ const env = {
     .split(",")
     .map((url) => url.trim())
     .filter(Boolean),
+  corsAllowedOrigins: [
+    ...new Set(
+      [
+        process.env.CORS_ALLOWED_ORIGINS,
+        process.env.FRONTEND_URL,
+        "https://shringar-general-store.vercel.app",
+      ]
+        .filter(Boolean)
+        .flatMap((value) => value.split(","))
+        .map((origin) => origin.trim())
+        .filter(Boolean),
+    ),
+  ],
   databaseUrl: process.env.DATABASE_URL,
   databaseSsl: process.env.DATABASE_SSL === "true",
   databaseSslRejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false",
-  databasePoolMax: Number(process.env.DATABASE_POOL_MAX || 10),
+  databasePoolMax: Number(
+    process.env.DATABASE_POOL_MAX ||
+      (process.env.VERCEL ? 2 : 10),
+  ),
   jwtSecret: process.env.JWT_SECRET,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN,
   cookieSecure: process.env.COOKIE_SECURE === "true",
@@ -44,7 +56,45 @@ const env = {
   delhiveryDiagnosticsRetentionDays: Number(
     process.env.DELHIVERY_DIAGNOSTICS_RETENTION_DAYS || 90,
   ),
+  dtdcEnvironment: process.env.DTDC_ENVIRONMENT,
+  dtdcOrderApiBaseUrl: process.env.DTDC_ORDER_API_BASE_URL,
+  dtdcLabelApiBaseUrl: process.env.DTDC_LABEL_API_BASE_URL,
+  dtdcCancellationApiBaseUrl: process.env.DTDC_CANCELLATION_API_BASE_URL,
+  dtdcEpodApiBaseUrl: process.env.DTDC_EPOD_API_BASE_URL,
+  dtdcTrackingApiBaseUrl: process.env.DTDC_TRACKING_API_BASE_URL,
+  dtdcPincodeApiBaseUrl: process.env.DTDC_PINCODE_API_BASE_URL,
+  dtdcApiKey: process.env.DTDC_API_KEY,
+  dtdcCustomerCode: process.env.DTDC_CUSTOMER_CODE,
+  dtdcUsername: process.env.DTDC_USERNAME,
+  dtdcPassword: process.env.DTDC_PASSWORD,
+  dtdcTrackingToken: process.env.DTDC_TRACKING_TOKEN,
+  dtdcTrackingTokenRefreshSeconds:
+    process.env.DTDC_TRACKING_TOKEN_REFRESH_SECONDS
+      ? Number(process.env.DTDC_TRACKING_TOKEN_REFRESH_SECONDS)
+      : null,
+  dtdcDefaultServiceTypeId: process.env.DTDC_DEFAULT_SERVICE_TYPE_ID,
+  dtdcDefaultLoadType: process.env.DTDC_DEFAULT_LOAD_TYPE,
+  dtdcDefaultConsignmentType: process.env.DTDC_DEFAULT_CONSIGNMENT_TYPE,
+  dtdcCommodityId: process.env.DTDC_COMMODITY_ID,
+  dtdcOriginName: process.env.DTDC_ORIGIN_NAME,
+  dtdcOriginPhone: process.env.DTDC_ORIGIN_PHONE,
+  dtdcOriginAlternatePhone: process.env.DTDC_ORIGIN_ALTERNATE_PHONE,
+  dtdcOriginEmail: process.env.DTDC_ORIGIN_EMAIL,
+  dtdcOriginAddressLine1: process.env.DTDC_ORIGIN_ADDRESS_LINE_1,
+  dtdcOriginAddressLine2: process.env.DTDC_ORIGIN_ADDRESS_LINE_2,
   dtdcOriginPincode: process.env.DTDC_ORIGIN_PINCODE,
+  dtdcOriginCity: process.env.DTDC_ORIGIN_CITY,
+  dtdcOriginState: process.env.DTDC_ORIGIN_STATE,
+  dtdcReturnName: process.env.DTDC_RETURN_NAME,
+  dtdcReturnPhone: process.env.DTDC_RETURN_PHONE,
+  dtdcReturnEmail: process.env.DTDC_RETURN_EMAIL,
+  dtdcReturnAddressLine1: process.env.DTDC_RETURN_ADDRESS_LINE_1,
+  dtdcReturnAddressLine2: process.env.DTDC_RETURN_ADDRESS_LINE_2,
+  dtdcReturnPincode: process.env.DTDC_RETURN_PINCODE,
+  dtdcReturnCity: process.env.DTDC_RETURN_CITY,
+  dtdcReturnState: process.env.DTDC_RETURN_STATE,
+  dtdcLabelCode: process.env.DTDC_LABEL_CODE,
+  dtdcLabelFormat: process.env.DTDC_LABEL_FORMAT,
   rapidoLocalServiceablePincodes: [
     ...new Set(
       (process.env.RAPIDO_LOCAL_SERVICEABLE_PINCODES || "")
@@ -54,7 +104,10 @@ const env = {
     ),
   ],
   paymentReservationTtlMinutes: Number(process.env.PAYMENT_RESERVATION_TTL_MINUTES || 20),
-  uploadDir: path.resolve(backendRoot, process.env.UPLOAD_DIR || "uploads"),
+  uploadDir: path.resolve(
+    process.env.VERCEL ? "/tmp" : backendRoot,
+    process.env.UPLOAD_DIR || (process.env.VERCEL ? "sgs-uploads" : "uploads"),
+  ),
   maxImageSizeMb: Number(process.env.MAX_IMAGE_SIZE_MB || 5),
   adminEmail: process.env.ADMIN_EMAIL,
   adminPassword: process.env.ADMIN_PASSWORD,
@@ -64,7 +117,10 @@ function validateEnvironment({ requireDatabase = true } = {}) {
   if (!env.nodeEnv) {
     throw new Error("NODE_ENV is required. Add it to the backend .env file.");
   }
-  if (!Number.isInteger(env.port) || env.port < 1 || env.port > 65535) {
+  if (
+    !process.env.VERCEL &&
+    (!Number.isInteger(env.port) || env.port < 1 || env.port > 65535)
+  ) {
     throw new Error("PORT must be a valid TCP port in the backend .env file.");
   }
   if (!env.frontendUrls.length) {
@@ -116,6 +172,22 @@ function validateEnvironment({ requireDatabase = true } = {}) {
     throw new Error("DTDC_ORIGIN_PINCODE must be a six-digit pincode.");
   }
   if (
+    env.dtdcTrackingTokenRefreshSeconds !== null &&
+    (!Number.isFinite(env.dtdcTrackingTokenRefreshSeconds) ||
+      env.dtdcTrackingTokenRefreshSeconds < 60 ||
+      env.dtdcTrackingTokenRefreshSeconds > 86400)
+  ) {
+    throw new Error(
+      "DTDC_TRACKING_TOKEN_REFRESH_SECONDS must be an integer from 60 to 86400.",
+    );
+  }
+  if (
+    env.dtdcEnvironment &&
+    !["staging", "production"].includes(env.dtdcEnvironment.trim().toLowerCase())
+  ) {
+    throw new Error("DTDC_ENVIRONMENT must be staging or production.");
+  }
+  if (
     env.rapidoLocalServiceablePincodes.some(
       (pincode) => !/^\d{6}$/.test(pincode),
     )
@@ -125,19 +197,21 @@ function validateEnvironment({ requireDatabase = true } = {}) {
     );
   }
   if (env.nodeEnv === "production") {
-    const uploadDirSetting = process.env.UPLOAD_DIR?.trim();
-    const relativeUploadPath = path.relative(backendRoot, env.uploadDir);
-    if (
-      !uploadDirSetting ||
-      !path.isAbsolute(uploadDirSetting) ||
-      relativeUploadPath === "" ||
-      (!relativeUploadPath.startsWith(`..${path.sep}`) &&
-        relativeUploadPath !== ".." &&
-        !path.isAbsolute(relativeUploadPath))
-    ) {
-      throw new Error(
-        "Production UPLOAD_DIR must be an absolute persistent directory outside the backend application directory.",
-      );
+    if (!process.env.VERCEL) {
+      const uploadDirSetting = process.env.UPLOAD_DIR?.trim();
+      const relativeUploadPath = path.relative(backendRoot, env.uploadDir);
+      if (
+        !uploadDirSetting ||
+        !path.isAbsolute(uploadDirSetting) ||
+        relativeUploadPath === "" ||
+        (!relativeUploadPath.startsWith(`..${path.sep}`) &&
+          relativeUploadPath !== ".." &&
+          !path.isAbsolute(relativeUploadPath))
+      ) {
+        throw new Error(
+          "Production UPLOAD_DIR must be an absolute persistent directory outside the backend application directory.",
+        );
+      }
     }
     const delhiverySettings = [
       env.delhiveryEnvironment,

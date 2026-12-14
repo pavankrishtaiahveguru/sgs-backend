@@ -2,6 +2,7 @@ const express = require("express");
 const validate = require("../middlewares/validateMiddleware");
 const customerController = require("../controllers/customerController");
 const invoiceController = require("../controllers/invoiceController");
+const dtdcController = require("../controllers/dtdcController");
 const {
   customerProfileSchema,
   customerAddressSchema,
@@ -15,6 +16,7 @@ router.patch("/profile", validate(customerProfileSchema), customerController.upd
 router.get("/orders", customerController.getOwnOrders);
 router.get("/orders/:id/invoice", invoiceController.downloadCustomer);
 router.get("/orders/:id", customerController.getOrderById);
+router.get("/orders/:id/dtdc/label", dtdcController.downloadCustomerLabel);
 router.get("/addresses", customerController.getAddresses);
 router.post("/addresses", validate(customerAddressSchema), customerController.createAddress);
 router.patch("/addresses/:id", validate(customerAddressUpdateSchema), customerController.updateAddress);

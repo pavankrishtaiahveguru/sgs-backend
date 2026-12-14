@@ -526,3 +526,37 @@ The following are not complete backend implementations:
 - DTDC authenticated API integration and shipment lifecycle
 - Pincode/delivery availability APIs
 - Invoice generation/download
+## Vercel Deployment
+
+Deploy this directory as the backend project. The repository provides `api/index.js`
+and `vercel.json` for Express serverless routing.
+
+Configure these Vercel environment variables:
+
+- `NODE_ENV=production`
+- `PORT` is not required for Vercel serverless functions
+- `FRONTEND_URL=https://shringar-general-store.vercel.app`
+- `CORS_ALLOWED_ORIGINS=https://shringar-general-store.vercel.app`
+- `DATABASE_URL` for the production PostgreSQL database
+- `DATABASE_SSL=true` when the database requires SSL
+- `DATABASE_SSL_REJECT_UNAUTHORIZED=true`
+- `DATABASE_POOL_MAX=2`
+- `JWT_SECRET` with at least 32 random characters
+- `JWT_EXPIRES_IN=7d`
+- `COOKIE_SECURE=true`
+- Production Razorpay variables when payment is enabled
+
+After changing environment variables or the backend entrypoint, redeploy the backend
+and then configure the frontend Vercel environment variable:
+
+- `NEXT_PUBLIC_API_URL=https://sgs-backend-ebon.vercel.app/api`
+
+Redeploy the frontend after changing `NEXT_PUBLIC_API_URL`. Verify:
+
+- `GET https://sgs-backend-ebon.vercel.app/api/health`
+- `GET https://sgs-backend-ebon.vercel.app/api/categories`
+- `GET https://sgs-backend-ebon.vercel.app/api/banners/home`
+- `GET https://sgs-backend-ebon.vercel.app/api/reviews`
+- `GET https://sgs-backend-ebon.vercel.app/api/products/featured`
+- `GET https://sgs-backend-ebon.vercel.app/api/instagram-reels`
+
