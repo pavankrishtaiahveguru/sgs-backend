@@ -1,0 +1,650 @@
+const { createHash, randomUUID, timingSafeEqual } = require("node:crypto");
+const AppError = require("../utils/appError");
+const { env } = require("../config/env");
+const orderTrackingRepository = require("../repositories/orderTrackingRepository");
+const { parseScanPush } = require("./delhiveryTracking");
+const { getDefaultDelhiveryClient } = require("./delhiveryClient");
+const { recordOperation } = require("./delhiveryDiagnosticsService");
+
+const ONLINE_PAYMENT_METHODS = new Set([
+  "RAZORPAY",
+  "CARD",
+  "NETBANKING",
+  "WALLET",
+  "UPI",
+  "EMI",
+  "PAYLATER",
+  "BANK_TRANSFER",
+  "CARDLESS_EMI",
+  "NACH",
+  "EMANDATE",
+  "UPI_QR",
+]);
+
+function getPincode(address) {
+  const pincode = String(address?.postal_code || "").trim();
+  if (!/^\d{6}$/.test(pincode)) {
+    throw new AppError("The order does not have a valid six-digit delivery pincode.", 400);
+  }
+  return pincode;
+}
+
+function verifyPrepaidServiceability(response, pincode) {
+  if (!response || !Array.isArray(response.delivery_codes)) {
+    throw new AppError("Delhivery returned an unrecognized serviceability response.", 502);
+  }
+  const record = response.delivery_codes.find(
+    (item) => String(item?.postal_code?.pin ?? "") === pincode,
+  );
+  if (!record?.postal_code) {
+    return { serviceable: false, pincode, reason: "Pincode is not serviceable." };
+  }
+  const postalCode = record.postal_code;
+  const serviceable =
+    String(postalCode.pre_paid || "").toUpperCase() === "Y" &&
+    String(postalCode.remarks || "").trim() === "";
+  return {
+    serviceable,
+    pincode,
+    city: postalCode.city || null,
+    state: postalCode.state_code || null,
+    reason: serviceable
+      ? null
+      : postalCode.remarks || "Prepaid service is unavailable for this pincode.",
+  };
+}
+
+function getPackageWeightGrams(order) {
+  const rawWeight = order.package_weight_grams;
+  const packageWeightGrams =
+    typeof rawWeight === "number"
+      ? rawWeight
+      : typeof rawWeight === "string" && rawWeight.trim()
+        ? Number(rawWeight)
+        : NaN;
+  if (!Number.isFinite(packageWeightGrams) || packageWeightGrams <= 0) {
+    throw new AppError(
+      "The order does not have a valid stored shipment weight in grams.",
+      400,
+    );
+  }
+  return packageWeightGrams;
+}
+
+function resolveManifestPaymentMode(order) {
+  const paymentMethod = String(order.payment_method || "").trim().toUpperCase();
+  const explicitMode = String(order.payment_mode || "").trim().toUpperCase();
+  if (paymentMethod === "COD" || explicitMode === "COD") {
+    throw new AppError("Cash on Delivery is not supported for SGS shipments.", 409);
+  }
+  if (explicitMode === "PICKUP") return "Pickup";
+  if (explicitMode === "REPL") return "REPL";
+  if (explicitMode && explicitMode !== "PREPAID") {
+    throw new AppError("The order payment mode is not supported for Delhivery.", 409);
+  }
+  if (!ONLINE_PAYMENT_METHODS.has(paymentMethod)) {
+    throw new AppError("The order payment method is not supported for Delhivery.", 409);
+  }
+  return "Prepaid";
+}
+
+function prepareManifestPayload(order, pickupLocation = env.delhiveryPickupLocation) {
+  const packageWeightGrams = getPackageWeightGrams(order);
+  const address = order.shipping_address || {};
+  const name = String(
+    address.recipient_name || order.customer_name || "",
+  ).trim();
+  const phone = String(
+    address.mobile || order.customer_mobile || "",
+  ).replace(/[^\d+]/g, "");
+  const addressLine = [
+    address.address_line_1,
+    address.address_line_2,
+  ].filter(Boolean).join(", ").trim();
+  const pincode = getPincode(address);
+  const city = String(address.city || "").trim();
+  const state = String(address.state || "").trim();
+  const country = String(address.country || "India").trim();
+  const description = (order.items || [])
+    .map((item) => `${item.product_name}${item.variant_name ? ` (${item.variant_name})` : ""} x${item.quantity}`)
+    .join(", ")
+    .slice(0, 1000);
+  const quantity = (order.items || []).reduce(
+    (total, item) => total + Number(item.quantity || 0),
+    0,
+  );
+  const totalAmount = Number(order.total_amount);
+
+  if (!name || name.length > 120) {
+    throw new AppError("The delivery recipient name is missing or invalid.", 400);
+  }
+  if (!/^(?:\+?91)?[6-9]\d{9}$/.test(phone)) {
+    throw new AppError("The delivery phone number is missing or invalid.", 400);
+  }
+  if (!addressLine || addressLine.length > 250) {
+    throw new AppError("The delivery address is missing or too long.", 400);
+  }
+  if (!city || !state || !country || !description || quantity < 1) {
+    throw new AppError("The order is missing required shipment information.", 400);
+  }
+  if (!order.order_number || String(order.order_number).length > 50) {
+    throw new AppError("The SGS order reference is missing or exceeds Delhivery's 50-character limit.", 400);
+  }
+  if (!Number.isFinite(totalAmount) || totalAmount < 0) {
+    throw new AppError("The order total is invalid for shipment creation.", 400);
+  }
+  if (!Number.isSafeInteger(quantity) || quantity < 1) {
+    throw new AppError("The order item quantity is invalid for shipment creation.", 400);
+  }
+  if (!pickupLocation) {
+    throw new AppError("The Delhivery pickup location is not configured.", 503);
+  }
+
+  const shipment = {
+    name,
+    add: addressLine,
+    pin: pincode,
+    city,
+    state,
+    country,
+    phone,
+    order: order.order_number,
+    payment_mode: resolveManifestPaymentMode(order),
+    products_desc: description,
+    total_amount: totalAmount.toFixed(2),
+    quantity: String(quantity),
+    weight: packageWeightGrams,
+    waybill: "",
+    shipping_mode: "Surface",
+  };
+  return {
+    diagnosticMetadata: {
+      shipment_id: order.shipment_id || null,
+      internal_field: "package_weight_grams",
+      internal_package_weight_grams: packageWeightGrams,
+      internal_package_weight_unit: "g",
+      provider_weight_field: "weight",
+      provider_weight_value: packageWeightGrams,
+      provider_weight_unit: "gms",
+      provider_weight_contract: "confirmed",
+    },
+    payload: {
+      pickup_location: { name: pickupLocation },
+      shipments: [shipment],
+    },
+  };
+}
+
+function buildManifestPayload(order, pickupLocation = env.delhiveryPickupLocation) {
+  return prepareManifestPayload(order, pickupLocation).payload;
+}
+
+function extractCarrierField(value, targetKey) {
+  if (!value || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    const matches = value
+      .map((item) => extractCarrierField(item, targetKey))
+      .filter(Boolean);
+    return matches.length === 1 ? matches[0] : null;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (key.toLowerCase() === targetKey.toLowerCase() && typeof item === "string" && item.trim()) {
+      return item.trim();
+    }
+  }
+  const matches = Object.values(value)
+    .map((item) => extractCarrierField(item, targetKey))
+    .filter(Boolean);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function extractLabelUrl(value) {
+  if (!value || typeof value !== "object") return null;
+  const values = Array.isArray(value) ? value : Object.values(value);
+  for (const item of values) {
+    if (typeof item === "string" && /^https:\/\//i.test(item)) {
+      try {
+        const url = new URL(item);
+        if (
+          url.hostname === "amazonaws.com" ||
+          url.hostname.endsWith(".amazonaws.com")
+        ) {
+          return url.toString();
+        }
+      } catch {
+        continue;
+      }
+    }
+    const nested = extractLabelUrl(item);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function safeHeaderEquals(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string" || !expected) {
+    return false;
+  }
+  const actualBuffer = Buffer.from(actual);
+  const expectedBuffer = Buffer.from(expected);
+  return (
+    actualBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(actualBuffer, expectedBuffer)
+  );
+}
+
+function fingerprintPayload(payload) {
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+async function reconcileUnmatchedEvents(awb, context = {}) {
+  const startedAt = Date.now();
+  try {
+    const unmatchedEvents = await orderTrackingRepository.getUnmatchedEventsByAwb(awb);
+    let reconciledEventCount = 0;
+    for (const unmatched of unmatchedEvents) {
+      const event = parseScanPush(unmatched.raw_payload);
+      if (!event || event.awb !== awb) continue;
+      const applied = await orderTrackingRepository.applyTrackingEvent(event);
+      if (applied.matched) {
+        await orderTrackingRepository.markUnmatchedEventReconciled(unmatched.id);
+        if (!applied.duplicate) reconciledEventCount += 1;
+      }
+    }
+    await recordOperation({
+      operationName: "UNMATCHED_EVENT_RECONCILIATION",
+      ...context,
+      endpointPath: "internal/shipment/unmatched-event-reconciliation",
+      httpMethod: "INTERNAL",
+      requestPayload: { awb, unmatchedEventCount: unmatchedEvents.length },
+      responsePayload: { reconciledEventCount },
+      success: true,
+      durationMs: Date.now() - startedAt,
+    });
+    return reconciledEventCount;
+  } catch (error) {
+    await recordOperation({
+      operationName: "UNMATCHED_EVENT_RECONCILIATION",
+      ...context,
+      endpointPath: "internal/shipment/unmatched-event-reconciliation",
+      httpMethod: "INTERNAL",
+      requestPayload: { awb },
+      success: false,
+      errorCode: error.code || "RECONCILIATION_FAILED",
+      errorMessage: error.message,
+      durationMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+}
+
+async function checkOrderServiceability(
+  orderId,
+  client = getDefaultDelhiveryClient(),
+  context = {},
+) {
+  const order = await orderTrackingRepository.getShipmentOrder(orderId);
+  if (!order) throw new AppError("Order not found.", 404);
+  if (!env.delhiveryPickupLocation) {
+    throw new AppError("The Delhivery pickup location is not configured.", 503);
+  }
+  const pincode = getPincode(order.shipping_address);
+  const requestContext = {
+    requestId: context.requestId,
+    orderId: order.id,
+    orderNumber: order.order_number,
+  };
+  const response = await client.checkPincode(pincode, requestContext);
+  try {
+    return {
+      ...verifyPrepaidServiceability(response, pincode),
+      pickup_location_configured: Boolean(env.delhiveryPickupLocation),
+      pickup_location: env.delhiveryPickupLocation || null,
+    };
+  } catch (error) {
+    await recordOperation({
+      operationName: "SERVICEABILITY_RESPONSE_VALIDATION",
+      ...requestContext,
+      httpMethod: "INTERNAL",
+      endpointPath: "internal/serviceability/response-validation",
+      requestPayload: { pincode },
+      responsePayload: response,
+      success: false,
+      errorCode: "UNEXPECTED_PROVIDER_RESPONSE",
+      errorMessage: error.message,
+      durationMs: 0,
+    });
+    throw error;
+  }
+}
+
+async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()) {
+  const order = await orderTrackingRepository.getShipmentOrder(orderId);
+  if (!order) throw new AppError("Order not found.", 404);
+  if (order.payment_status !== "PAID") {
+    throw new AppError("A Delhivery shipment can only be created for a paid order.", 409);
+  }
+  const { payload, diagnosticMetadata } = prepareManifestPayload(order);
+  if (!["CONFIRMED", "PROCESSING"].includes(order.shipping_status)) {
+    throw new AppError("This order is not eligible for shipment creation.", 409);
+  }
+  const requestContext = {
+    requestId: randomUUID(),
+    orderId: order.id,
+    orderNumber: order.order_number,
+  };
+  const serviceability = await checkOrderServiceability(
+    orderId,
+    client,
+    requestContext,
+  );
+  if (!serviceability.serviceable) {
+    throw new AppError(
+      serviceability.reason || "Delhivery does not service this prepaid destination.",
+      422,
+    );
+  }
+
+  const attempt = await orderTrackingRepository.reserveShipmentCreation(
+    orderId,
+    fingerprintPayload(payload),
+  );
+  let result;
+  try {
+    result = await client.createManifest(payload, {
+      ...requestContext,
+      shipmentId: attempt.id,
+      diagnosticMetadata: {
+        ...diagnosticMetadata,
+        shipment_id: attempt.id,
+      },
+    });
+  } catch (error) {
+    await orderTrackingRepository.markShipmentOutcomeUnknown(
+      attempt.id,
+      error.message || "Delhivery did not confirm the shipment result.",
+    );
+    throw new AppError(
+      "Delhivery did not confirm whether it created the shipment. Refresh tracking before retrying.",
+      error.statusCode === 504 ? 504 : 502,
+    );
+  }
+
+  const awb = extractCarrierField(result, "waybill");
+  await recordOperation({
+    operationName: "AWB_EXTRACTION",
+    ...requestContext,
+    httpMethod: "INTERNAL",
+    endpointPath: "internal/shipment/awb-extraction",
+    requestPayload: { operation: "SHIPMENT_MANIFEST" },
+    responsePayload: awb ? { waybill: awb } : result,
+    success: Boolean(awb),
+    errorCode: awb ? null : "AWB_NOT_RETURNED",
+    errorMessage: awb ? null : "Manifest response did not contain a waybill.",
+    durationMs: 0,
+  });
+  if (!awb) {
+    await orderTrackingRepository.markShipmentOutcomeUnknown(
+      attempt.id,
+      "Manifest response did not contain a waybill.",
+    );
+    throw new AppError(
+      "Delhivery accepted the request without a recognizable waybill. Refresh tracking before retrying.",
+      502,
+    );
+  }
+  const shipment = await orderTrackingRepository.finishShipmentCreation(attempt.id, {
+    awb,
+    shipmentReference: null,
+    trackingUrl: null,
+  });
+  let reconciledEventCount;
+  try {
+    reconciledEventCount = await reconcileUnmatchedEvents(awb, requestContext);
+  } catch (error) {
+    const reconciliationError = new AppError(
+      "The shipment was created, but a queued carrier scan could not be reconciled. Do not retry shipment creation.",
+      500,
+    );
+    reconciliationError.cause = error;
+    throw reconciliationError;
+  }
+  return { ...shipment, reconciled_event_count: reconciledEventCount };
+}
+
+async function resolveUnknownOrderShipment(
+  orderId,
+  adminId,
+  { awb, confirmedNotCreated, reason },
+) {
+  const requestId = randomUUID();
+  const startedAt = Date.now();
+  const normalizedAwb = typeof awb === "string" ? awb.trim() : "";
+  const normalizedReason = typeof reason === "string" ? reason.trim() : "";
+  if (normalizedReason.length < 5 || normalizedReason.length > 500) {
+    throw new AppError("Provide a reconciliation reason between 5 and 500 characters.", 400);
+  }
+  if (normalizedAwb) {
+    if (confirmedNotCreated || !/^[a-z0-9-]{4,120}$/i.test(normalizedAwb)) {
+      throw new AppError("Enter a valid waybill or confirm that Delhivery did not create the shipment.", 400);
+    }
+  } else if (confirmedNotCreated !== true) {
+    throw new AppError("Enter the existing waybill or confirm that Delhivery did not create the shipment.", 400);
+  }
+  let shipment;
+  try {
+    shipment = await orderTrackingRepository.resolveUnknownShipment(
+      orderId,
+      adminId,
+      {
+        awb: normalizedAwb || null,
+        reason: normalizedReason,
+      },
+    );
+    await recordOperation({
+      operationName: "SHIPMENT_RECONCILIATION",
+      requestId,
+      orderId,
+      httpMethod: "INTERNAL",
+      endpointPath: "internal/shipment/reconciliation",
+      requestPayload: {
+        awb: normalizedAwb || null,
+        confirmedNotCreated: !normalizedAwb,
+        reasonProvided: Boolean(normalizedReason),
+      },
+      responsePayload: shipment,
+      success: true,
+      durationMs: Date.now() - startedAt,
+    });
+  } catch (error) {
+    await recordOperation({
+      operationName: "SHIPMENT_RECONCILIATION",
+      requestId,
+      orderId,
+      httpMethod: "INTERNAL",
+      endpointPath: "internal/shipment/reconciliation",
+      requestPayload: { awb: normalizedAwb || null },
+      success: false,
+      errorCode: error.code || "RECONCILIATION_FAILED",
+      errorMessage: error.message,
+      durationMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+  let reconciledEventCount = 0;
+  if (normalizedAwb) {
+    try {
+      reconciledEventCount = await reconcileUnmatchedEvents(normalizedAwb, {
+        requestId,
+        orderId,
+      });
+    } catch (error) {
+      const reconciliationError = new AppError(
+        "The shipment was reconciled, but a queued carrier scan could not be applied.",
+        500,
+      );
+      reconciliationError.cause = error;
+      throw reconciliationError;
+    }
+  }
+  return { ...shipment, reconciled_event_count: reconciledEventCount };
+}
+
+async function getOrderShippingLabel(orderId, client = getDefaultDelhiveryClient()) {
+  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
+  if (!shipment) throw new AppError("A Delhivery shipment has not been created.", 404);
+  if (shipment.creation_status !== "CREATED" || !shipment.awb) {
+    throw new AppError("The Delhivery shipment does not have a confirmed waybill.", 409);
+  }
+  const requestId = randomUUID();
+  const startedAt = Date.now();
+  const requestContext = {
+    requestId,
+    orderId: shipment.order_id || orderId,
+    orderNumber: shipment.external_order_reference,
+  };
+  const response = await client.getLabel(shipment.awb, {
+    ...requestContext,
+  });
+  const labelUrl = extractLabelUrl(response);
+  await recordOperation({
+    operationName: "PACKING_SLIP_RESPONSE_VALIDATION",
+    ...requestContext,
+    httpMethod: "INTERNAL",
+    endpointPath: "internal/shipping/packing-slip-validation",
+    requestPayload: { awb: shipment.awb },
+    responsePayload: labelUrl ? { label_available: true } : response,
+    success: Boolean(labelUrl),
+    errorCode: labelUrl ? null : "LABEL_URL_NOT_RETURNED",
+    errorMessage: labelUrl ? null : "Delhivery did not return a supported PDF label link.",
+    durationMs: Date.now() - startedAt,
+  });
+  if (!labelUrl) {
+    throw new AppError("Delhivery did not return a supported PDF label link.", 502);
+  }
+  return { label_url: labelUrl };
+}
+
+async function requestPickup({ adminId, pickupDate, pickupTime }, client = getDefaultDelhiveryClient()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(pickupDate || "")) {
+    throw new AppError("Enter a valid pickup date.", 400);
+  }
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pickupTime || "")) {
+    throw new AppError("Enter a valid pickup time.", 400);
+  }
+  const scheduledAt = new Date(`${pickupDate}T${pickupTime}:00+05:30`);
+  const [year, month, day] = pickupDate.split("-").map(Number);
+  const calendarDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    throw new AppError("Enter a valid pickup date.", 400);
+  }
+  const now = new Date();
+  const latestAllowedDate = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  if (
+    Number.isNaN(scheduledAt.getTime()) ||
+    scheduledAt <= now ||
+    scheduledAt > latestAllowedDate
+  ) {
+    throw new AppError("Pickup must be scheduled in the future and within the next seven days.", 400);
+  }
+  const batch = await orderTrackingRepository.createPickupBatch({
+    pickupLocation: env.delhiveryPickupLocation,
+    pickupDate,
+    pickupTime: `${pickupTime}:00`,
+    adminId,
+  });
+  try {
+    await client.createPickup({
+      pickup_time: `${pickupTime}:00`,
+      pickup_date: pickupDate,
+      pickup_location: env.delhiveryPickupLocation,
+      expected_package_count: batch.expected_package_count,
+    }, { orderNumber: null });
+    await orderTrackingRepository.updatePickupBatch(batch.id, "CREATED");
+    return {
+      ...batch,
+      status: "CREATED",
+      provider_reference: null,
+    };
+  } catch (error) {
+    await orderTrackingRepository.updatePickupBatch(batch.id, "UNKNOWN");
+    throw new AppError(
+      "Delhivery did not confirm the pickup request. It will not be submitted again automatically.",
+      error.statusCode === 504 ? 504 : 502,
+    );
+  }
+}
+
+async function refreshOrderTracking(orderId) {
+  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
+  if (!shipment) throw new AppError("A Delhivery shipment has not been created.", 404);
+  await recordOperation({
+    operationName: "TRACKING_REFRESH",
+    orderId,
+    orderNumber: shipment.external_order_reference,
+    httpMethod: "INTERNAL",
+    endpointPath: "internal/tracking/refresh",
+    requestPayload: { awb: shipment.awb },
+    success: false,
+    errorCode: "NOT_IMPLEMENTED",
+    errorMessage: "Tracking refresh is unavailable until the provider response schema is verified.",
+    durationMs: 0,
+  });
+  throw new AppError(
+    "Manual tracking sync is unavailable until Delhivery's tracking response schema is verified. Authenticated Scan Push events continue to update this order.",
+    501,
+  );
+}
+
+async function processScanPush(payload) {
+  const event = parseScanPush(payload);
+  if (!event) throw new AppError("Invalid Delhivery Scan Push payload.", 400);
+  const result = await orderTrackingRepository.applyTrackingEvent(event);
+  if (!result.matched) {
+    const inserted = await orderTrackingRepository.insertUnmatchedEvent({
+      awb: event.awb,
+      fingerprint: event.fingerprint,
+      reason: "UNMATCHED_AWB",
+      rawPayload: event.rawPayload,
+    });
+    return { quarantined: true, duplicate: !inserted };
+  }
+  return {
+    quarantined: false,
+    duplicate: Boolean(result.duplicate),
+    order_status: result.status,
+  };
+}
+
+function authenticateWebhook(request) {
+  if (
+    typeof env.delhiveryWebhookToken !== "string" ||
+    env.delhiveryWebhookToken.length < 32
+  ) {
+    throw new AppError("Delhivery webhook authentication is not configured.", 503);
+  }
+  const supplied = request.get(env.delhiveryWebhookAuthHeader);
+  if (!safeHeaderEquals(supplied, env.delhiveryWebhookToken)) {
+    throw new AppError("Invalid Delhivery webhook authorization.", 401);
+  }
+}
+
+module.exports = {
+  verifyPrepaidServiceability,
+  buildManifestPayload,
+  prepareManifestPayload,
+  extractCarrierField,
+  extractLabelUrl,
+  checkOrderServiceability,
+  createOrderShipment,
+  resolveUnknownOrderShipment,
+  getOrderShippingLabel,
+  requestPickup,
+  refreshOrderTracking,
+  processScanPush,
+  authenticateWebhook,
+};

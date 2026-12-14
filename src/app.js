@@ -1,0 +1,168 @@
+const express = require("express");
+const cookieParser = require("cookie-parser");
+const cors = require("cors");
+const helmet = require("helmet");
+const morgan = require("morgan");
+const { env } = require("./config/env");
+const authRoutes = require("./routes/authRoutes");
+const adminAuthRoutes = require("./routes/adminAuthRoutes");
+const authMiddleware = require("./middlewares/authMiddleware");
+const adminMiddleware = require("./middlewares/adminMiddleware");
+const categoryRoutes = require("./routes/categoryRoutes");
+const adminCategoryRoutes = require("./routes/adminCategoryRoutes");
+const adminSubcategoryRoutes = require("./routes/adminSubcategoryRoutes");
+const adminProductRoutes = require("./routes/adminProductRoutes");
+const adminInventoryRoutes = require("./routes/adminInventoryRoutes");
+const productRoutes = require("./routes/productRoutes");
+const bannerRoutes = require("./routes/bannerRoutes");
+const adminBannerRoutes = require("./routes/adminBannerRoutes");
+const reelRoutes = require("./routes/reelRoutes");
+const adminReelRoutes = require("./routes/adminReelRoutes");
+const reviewRoutes = require("./routes/reviewRoutes");
+const adminReviewRoutes = require("./routes/adminReviewRoutes");
+const adminCustomerRoutes = require("./routes/adminCustomerRoutes");
+const customerRoutes = require("./routes/customerRoutes");
+const guestRoutes = require("./routes/guestRoutes");
+const customerMiddleware = require("./middlewares/customerMiddleware");
+const paymentRoutes = require("./routes/paymentRoutes");
+const paymentController = require("./controllers/paymentController");
+const adminOrderRoutes = require("./routes/adminOrderRoutes");
+const delhiveryController = require("./controllers/delhiveryController");
+const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
+
+const app = express();
+
+app.disable("x-powered-by");
+app.use(helmet());
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || env.frontendUrls.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error("Origin is not allowed by CORS."));
+    },
+    credentials: true,
+  }),
+);
+app.post(
+  "/api/payments/razorpay/webhook",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  paymentController.webhook,
+);
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: false, limit: "1mb" }));
+app.use(cookieParser());
+app.use(morgan(env.nodeEnv === "production" ? "combined" : "dev"));
+app.post(
+  "/api/webhooks/delhivery/scan-push",
+  delhiveryController.scanPush,
+);
+
+const uploadFilePattern =
+  /^\/(?:banners|categories|instagram-reels|products|subcategories)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp)$/i;
+const uploadedImages = express.static(env.uploadDir, {
+  dotfiles: "deny",
+  fallthrough: true,
+  index: false,
+  immutable: true,
+  maxAge: "1y",
+  redirect: false,
+  setHeaders(response) {
+    response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    response.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+  },
+});
+app.use("/uploads", (request, response, next) => {
+  if (!uploadFilePattern.test(request.path)) {
+    next();
+    return;
+  }
+  uploadedImages(request, response, next);
+});
+
+app.get("/api/health", (_request, response) => {
+  response.status(200).json({
+    success: true,
+    message: "Shringar General Store API is running",
+  });
+});
+
+app.use("/api/auth", authRoutes);
+app.use("/api/guest", guestRoutes);
+app.use(
+  "/api/customer",
+  authMiddleware,
+  customerMiddleware,
+  customerRoutes,
+);
+app.use(
+  "/api/payments",
+  authMiddleware,
+  customerMiddleware,
+  paymentRoutes,
+);
+app.use("/api/admin/auth", adminAuthRoutes);
+app.use("/api/categories", categoryRoutes);
+app.use("/api/products", productRoutes);
+app.use("/api/banners", bannerRoutes);
+app.use("/api/instagram-reels", reelRoutes);
+app.use("/api/reviews", reviewRoutes);
+app.use(
+  "/api/admin/reviews",
+  authMiddleware,
+  adminMiddleware,
+  adminReviewRoutes,
+);
+app.use(
+  "/api/admin/customers",
+  authMiddleware,
+  adminMiddleware,
+  adminCustomerRoutes,
+);
+app.use(
+  "/api/admin/instagram-reels",
+  authMiddleware,
+  adminMiddleware,
+  adminReelRoutes,
+);
+app.use(
+  "/api/admin/banners",
+  authMiddleware,
+  adminMiddleware,
+  adminBannerRoutes,
+);
+app.use("/api/admin/categories", authMiddleware, adminMiddleware, adminCategoryRoutes);
+app.use(
+  "/api/admin/subcategories",
+  authMiddleware,
+  adminMiddleware,
+  adminSubcategoryRoutes,
+);
+app.use(
+  "/api/admin/products",
+  authMiddleware,
+  adminMiddleware,
+  adminProductRoutes,
+);
+app.use(
+  "/api/admin/inventory",
+  authMiddleware,
+  adminMiddleware,
+  adminInventoryRoutes,
+);
+app.use("/api/admin/orders", authMiddleware, adminMiddleware, adminOrderRoutes);
+app.use(
+  "/api/admin/dashboard",
+  authMiddleware,
+  adminMiddleware,
+  adminDashboardRoutes,
+);
+app.use("/api/admin", authMiddleware, adminMiddleware);
+app.use(notFound);
+app.use(errorHandler);
+
+module.exports = app;

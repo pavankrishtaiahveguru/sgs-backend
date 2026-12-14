@@ -1,0 +1,208 @@
+const { randomUUID } = require("node:crypto");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { env } = require("../config/env");
+const { validateImageFile } = require("../utils/imageValidation");
+const AppError = require("../utils/appError");
+
+const UPLOAD_FOLDERS = new Set([
+  "banners",
+  "categories",
+  "instagram-reels",
+  "products",
+  "subcategories",
+]);
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const IMAGE_FILENAME_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp)$/i;
+
+function isWithinDirectory(root, candidate) {
+  const relativePath = path.relative(root, candidate);
+  return (
+    relativePath === "" ||
+    (relativePath !== ".." &&
+      !relativePath.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativePath))
+  );
+}
+
+function getUploadRoot() {
+  return path.resolve(env.uploadDir);
+}
+
+async function ensureUploadRoot() {
+  const uploadRoot = getUploadRoot();
+  try {
+    await fs.mkdir(uploadRoot, { recursive: true, mode: 0o750 });
+    await fs.access(uploadRoot, fs.constants.W_OK);
+  } catch (error) {
+    console.error("Configured image storage directory is unavailable.", {
+      errorCode: error.code || "FILESYSTEM_FAILURE",
+    });
+    throw new AppError("Configured image storage directory is not writable.", 503);
+  }
+  return uploadRoot;
+}
+
+async function uploadImage({ folder, entityId, file }) {
+  if (!UPLOAD_FOLDERS.has(folder) || !UUID_PATTERN.test(entityId || "")) {
+    throw new AppError("Invalid image storage location.", 400);
+  }
+  const { extension } = validateImageFile(file);
+  const uploadRoot = await ensureUploadRoot();
+  const entityDirectory = path.resolve(uploadRoot, folder, entityId);
+  if (!isWithinDirectory(uploadRoot, entityDirectory)) {
+    throw new AppError("Invalid image storage location.", 400);
+  }
+
+  const filename = `${randomUUID()}${extension}`;
+  let imagePath;
+  try {
+    await fs.mkdir(entityDirectory, { recursive: true, mode: 0o750 });
+    const realRoot = await fs.realpath(uploadRoot);
+    const realDirectory = await fs.realpath(entityDirectory);
+    if (!isWithinDirectory(realRoot, realDirectory)) {
+      throw new AppError("Image storage path is outside the configured upload directory.", 400);
+    }
+    imagePath = path.join(realDirectory, filename);
+    await fs.writeFile(imagePath, file.buffer, {
+      flag: "wx",
+      mode: 0o640,
+    });
+  } catch (error) {
+    if (imagePath) {
+      try {
+        await fs.unlink(imagePath);
+      } catch (cleanupError) {
+        if (cleanupError.code !== "ENOENT") {
+          reportCleanupFailure("Failed image upload rollback", cleanupError);
+        }
+      }
+    }
+    if (error instanceof AppError) throw error;
+    console.error("Image storage write failed.", {
+      folder,
+      errorCode: error.code || "FILESYSTEM_FAILURE",
+    });
+    throw new AppError("Unable to store the uploaded image.", 503);
+  }
+
+  return `/uploads/${folder}/${entityId}/${filename}`;
+}
+
+async function deleteImage(imageUrl, expectedFolder) {
+  if (!imageUrl || typeof imageUrl !== "string") return;
+  if (!imageUrl.startsWith("/uploads/")) return;
+
+  const match = imageUrl.match(
+    /^\/uploads\/(banners|categories|instagram-reels|products|subcategories)\/([^/]+)\/([^/]+)$/,
+  );
+  if (
+    !match ||
+    match[1] !== expectedFolder ||
+    !UUID_PATTERN.test(match[2]) ||
+    !IMAGE_FILENAME_PATTERN.test(match[3])
+  ) {
+    throw new AppError("Invalid local image reference.", 400);
+  }
+
+  const uploadRoot = getUploadRoot();
+  const entityDirectory = path.resolve(uploadRoot, expectedFolder, match[2]);
+  const imagePath = path.resolve(entityDirectory, match[3]);
+  if (
+    !isWithinDirectory(uploadRoot, entityDirectory) ||
+    !isWithinDirectory(entityDirectory, imagePath)
+  ) {
+    throw new AppError("Invalid local image reference.", 400);
+  }
+
+  try {
+    const realRoot = await fs.realpath(uploadRoot);
+    const realDirectory = await fs.realpath(entityDirectory);
+    const realImagePath = await fs.realpath(imagePath);
+    if (
+      !isWithinDirectory(realRoot, realDirectory) ||
+      !isWithinDirectory(realDirectory, realImagePath)
+    ) {
+      throw new AppError("Image storage path is outside the configured upload directory.", 400);
+    }
+    const imageStats = await fs.lstat(imagePath);
+    if (!imageStats.isFile() || imageStats.isSymbolicLink()) {
+      throw new AppError("Invalid local image file.", 400);
+    }
+    await fs.unlink(imagePath);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    if (error instanceof AppError) throw error;
+    console.error("Image storage deletion failed.", {
+      folder: expectedFolder,
+      errorCode: error.code || "FILESYSTEM_FAILURE",
+    });
+    throw new AppError("Unable to remove the image from storage.", 503);
+  }
+}
+
+function uploadCategoryImage({ categoryId, file }) {
+  return uploadImage({ folder: "categories", entityId: categoryId, file });
+}
+
+function uploadProductImage({ productId, file }) {
+  return uploadImage({ folder: "products", entityId: productId, file });
+}
+
+function uploadBannerImage({ bannerId, type, file }) {
+  if (!["desktop", "mobile"].includes(type)) {
+    throw new AppError("Invalid banner image type.", 400);
+  }
+  return uploadImage({ folder: "banners", entityId: bannerId, file });
+}
+
+function uploadReelThumbnail({ reelId, file }) {
+  return uploadImage({ folder: "instagram-reels", entityId: reelId, file });
+}
+
+function uploadSubcategoryImage({ subcategoryId, file }) {
+  return uploadImage({ folder: "subcategories", entityId: subcategoryId, file });
+}
+
+function deleteCategoryImage(imageUrl) {
+  return deleteImage(imageUrl, "categories");
+}
+
+function deleteProductImage(imageUrl) {
+  return deleteImage(imageUrl, "products");
+}
+
+function deleteBannerImage(imageUrl) {
+  return deleteImage(imageUrl, "banners");
+}
+
+function deleteReelThumbnail(imageUrl) {
+  return deleteImage(imageUrl, "instagram-reels");
+}
+
+function deleteSubcategoryImage(imageUrl) {
+  return deleteImage(imageUrl, "subcategories");
+}
+
+function reportCleanupFailure(operation, error) {
+  console.error(`${operation} image cleanup failed.`, {
+    errorCode: error.code || "FILESYSTEM_FAILURE",
+  });
+}
+
+module.exports = {
+  ensureUploadRoot,
+  reportCleanupFailure,
+  uploadCategoryImage,
+  deleteCategoryImage,
+  uploadProductImage,
+  deleteProductImage,
+  uploadBannerImage,
+  deleteBannerImage,
+  uploadReelThumbnail,
+  deleteReelThumbnail,
+  uploadSubcategoryImage,
+  deleteSubcategoryImage,
+};

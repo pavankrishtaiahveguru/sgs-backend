@@ -1,0 +1,13 @@
+ALTER TABLE admins
+  ADD COLUMN IF NOT EXISTS status VARCHAR(30);
+
+UPDATE admins
+SET status = CASE WHEN active THEN 'active' ELSE 'inactive' END
+WHERE status IS NULL;
+
+ALTER TABLE admins
+  ALTER COLUMN status SET DEFAULT 'active',
+  ALTER COLUMN status SET NOT NULL;
+
+ALTER TABLE admins
+  ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;

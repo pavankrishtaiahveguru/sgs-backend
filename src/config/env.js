@@ -1,0 +1,211 @@
+const dotenv = require("dotenv");
+const path = require("node:path");
+
+const backendEnvPath = path.resolve(__dirname, "../../.env");
+const backendRoot = path.resolve(__dirname, "../..");
+const envFile = dotenv.config({ path: backendEnvPath, override: true });
+
+if (envFile.error) {
+  throw new Error("Unable to load the backend .env file.", { cause: envFile.error });
+}
+
+const env = {
+  nodeEnv: process.env.NODE_ENV,
+  port: Number(process.env.PORT),
+  frontendUrls: (process.env.FRONTEND_URL || "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean),
+  databaseUrl: process.env.DATABASE_URL,
+  databaseSsl: process.env.DATABASE_SSL === "true",
+  databaseSslRejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false",
+  databasePoolMax: Number(process.env.DATABASE_POOL_MAX || 10),
+  jwtSecret: process.env.JWT_SECRET,
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN,
+  cookieSecure: process.env.COOKIE_SECURE === "true",
+  smtpHost: process.env.SMTP_HOST,
+  smtpPort: Number(process.env.SMTP_PORT || 0),
+  smtpUser: process.env.SMTP_USER,
+  smtpPassword: process.env.SMTP_PASSWORD,
+  smtpFrom: process.env.SMTP_FROM,
+  devOtpEnabled:
+    process.env.NODE_ENV === "development" &&
+    process.env.DEV_OTP_ENABLED === "true",
+  razorpayKeyId: process.env.RAZORPAY_KEY_ID,
+  razorpayKeySecret: process.env.RAZORPAY_KEY_SECRET,
+  razorpayWebhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET,
+  delhiveryEnvironment: process.env.DELHIVERY_ENVIRONMENT,
+  delhiveryApiBaseUrl: process.env.DELHIVERY_API_BASE_URL,
+  delhiveryApiToken: process.env.DELHIVERY_API_TOKEN,
+  delhiveryPickupLocation: process.env.DELHIVERY_PICKUP_LOCATION,
+  delhiveryWebhookAuthHeader:
+    process.env.DELHIVERY_WEBHOOK_AUTH_HEADER || "x-delhivery-webhook-auth",
+  delhiveryWebhookToken: process.env.DELHIVERY_WEBHOOK_TOKEN,
+  delhiveryDiagnosticsRetentionDays: Number(
+    process.env.DELHIVERY_DIAGNOSTICS_RETENTION_DAYS || 90,
+  ),
+  dtdcOriginPincode: process.env.DTDC_ORIGIN_PINCODE,
+  rapidoLocalServiceablePincodes: [
+    ...new Set(
+      (process.env.RAPIDO_LOCAL_SERVICEABLE_PINCODES || "")
+        .split(",")
+        .map((pincode) => pincode.trim())
+        .filter(Boolean),
+    ),
+  ],
+  paymentReservationTtlMinutes: Number(process.env.PAYMENT_RESERVATION_TTL_MINUTES || 20),
+  uploadDir: path.resolve(backendRoot, process.env.UPLOAD_DIR || "uploads"),
+  maxImageSizeMb: Number(process.env.MAX_IMAGE_SIZE_MB || 5),
+  adminEmail: process.env.ADMIN_EMAIL,
+  adminPassword: process.env.ADMIN_PASSWORD,
+};
+
+function validateEnvironment({ requireDatabase = true } = {}) {
+  if (!env.nodeEnv) {
+    throw new Error("NODE_ENV is required. Add it to the backend .env file.");
+  }
+  if (!Number.isInteger(env.port) || env.port < 1 || env.port > 65535) {
+    throw new Error("PORT must be a valid TCP port in the backend .env file.");
+  }
+  if (!env.frontendUrls.length) {
+    throw new Error("FRONTEND_URL is required. Add it to the backend .env file.");
+  }
+  for (const frontendUrl of env.frontendUrls) {
+    try {
+      const parsedUrl = new URL(frontendUrl);
+      if (!["http:", "https:"].includes(parsedUrl.protocol)) throw new Error();
+    } catch {
+      throw new Error("FRONTEND_URL must contain valid HTTP or HTTPS origins.");
+    }
+  }
+  if (!Number.isFinite(env.maxImageSizeMb) || env.maxImageSizeMb <= 0) {
+    throw new Error("MAX_IMAGE_SIZE_MB must be a positive number.");
+  }
+  if (
+    !Number.isInteger(env.delhiveryDiagnosticsRetentionDays) ||
+    env.delhiveryDiagnosticsRetentionDays < 1 ||
+    env.delhiveryDiagnosticsRetentionDays > 3650
+  ) {
+    throw new Error(
+      "DELHIVERY_DIAGNOSTICS_RETENTION_DAYS must be an integer from 1 to 3650.",
+    );
+  }
+  if (requireDatabase && !env.databaseUrl) {
+    throw new Error("DATABASE_URL is required. Add it to the backend .env file.");
+  }
+  if (!env.jwtSecret) {
+    throw new Error("JWT_SECRET is required. Add it to the backend .env file.");
+  }
+  if (env.jwtSecret.length < 32) {
+    throw new Error("JWT_SECRET must contain at least 32 characters.");
+  }
+  if (!env.jwtExpiresIn) {
+    throw new Error("JWT_EXPIRES_IN is required. Add it to the backend .env file.");
+  }
+  if (
+    !Number.isInteger(env.paymentReservationTtlMinutes) ||
+    env.paymentReservationTtlMinutes < 5 ||
+    env.paymentReservationTtlMinutes > 60
+  ) {
+    throw new Error("PAYMENT_RESERVATION_TTL_MINUTES must be an integer from 5 to 60.");
+  }
+  if (
+    env.dtdcOriginPincode &&
+    !/^\d{6}$/.test(env.dtdcOriginPincode.trim())
+  ) {
+    throw new Error("DTDC_ORIGIN_PINCODE must be a six-digit pincode.");
+  }
+  if (
+    env.rapidoLocalServiceablePincodes.some(
+      (pincode) => !/^\d{6}$/.test(pincode),
+    )
+  ) {
+    throw new Error(
+      "RAPIDO_LOCAL_SERVICEABLE_PINCODES must contain only six-digit pincodes separated by commas.",
+    );
+  }
+  if (env.nodeEnv === "production") {
+    const uploadDirSetting = process.env.UPLOAD_DIR?.trim();
+    const relativeUploadPath = path.relative(backendRoot, env.uploadDir);
+    if (
+      !uploadDirSetting ||
+      !path.isAbsolute(uploadDirSetting) ||
+      relativeUploadPath === "" ||
+      (!relativeUploadPath.startsWith(`..${path.sep}`) &&
+        relativeUploadPath !== ".." &&
+        !path.isAbsolute(relativeUploadPath))
+    ) {
+      throw new Error(
+        "Production UPLOAD_DIR must be an absolute persistent directory outside the backend application directory.",
+      );
+    }
+    const delhiverySettings = [
+      env.delhiveryEnvironment,
+      env.delhiveryApiBaseUrl,
+      env.delhiveryApiToken,
+      env.delhiveryPickupLocation,
+      env.delhiveryWebhookToken,
+    ];
+    if (delhiverySettings.some(Boolean) && !delhiverySettings.every(Boolean)) {
+      throw new Error(
+        "Delhivery configuration is incomplete. Set environment, base URL, API token, pickup location, and webhook token together.",
+      );
+    }
+    if (env.delhiveryEnvironment && !["staging", "production"].includes(env.delhiveryEnvironment)) {
+      throw new Error("DELHIVERY_ENVIRONMENT must be staging or production.");
+    }
+    if (env.delhiveryApiBaseUrl) {
+      let delhiveryUrl;
+      try {
+        delhiveryUrl = new URL(env.delhiveryApiBaseUrl);
+      } catch {
+        throw new Error("DELHIVERY_API_BASE_URL must be a valid HTTPS URL.");
+      }
+      const expectedHost =
+        env.delhiveryEnvironment === "staging"
+          ? "staging-express.delhivery.com"
+          : "track.delhivery.com";
+      if (delhiveryUrl.protocol !== "https:" || delhiveryUrl.hostname !== expectedHost) {
+        throw new Error(
+          `DELHIVERY_API_BASE_URL must use https://${expectedHost} for the selected environment.`,
+        );
+      }
+      if (
+        delhiveryUrl.pathname !== "/" ||
+        delhiveryUrl.username ||
+        delhiveryUrl.password ||
+        delhiveryUrl.search ||
+        delhiveryUrl.hash
+      ) {
+        throw new Error("DELHIVERY_API_BASE_URL must be an origin without credentials, path, query, or fragment.");
+      }
+    }
+    if (env.delhiveryWebhookToken && env.delhiveryWebhookToken.length < 32) {
+      throw new Error("DELHIVERY_WEBHOOK_TOKEN must contain at least 32 characters.");
+    }
+    if (
+      env.delhiveryWebhookAuthHeader &&
+      !/^[a-z0-9-]+$/i.test(env.delhiveryWebhookAuthHeader)
+    ) {
+      throw new Error("DELHIVERY_WEBHOOK_AUTH_HEADER must be a valid HTTP header name.");
+    }
+    if (!env.cookieSecure) {
+      throw new Error("COOKIE_SECURE must be true in production.");
+    }
+    if (env.frontendUrls.some((url) => new URL(url).protocol !== "https:")) {
+      throw new Error("FRONTEND_URL must use HTTPS in production.");
+    }
+    if (!env.razorpayKeyId || !env.razorpayKeySecret || !env.razorpayWebhookSecret) {
+      throw new Error(
+        "RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_WEBHOOK_SECRET are required in production.",
+      );
+    }
+    if (!env.razorpayKeyId.startsWith("rzp_live_")) {
+      throw new Error("Production must use a live Razorpay key ID.");
+    }
+  }
+
+  return env;
+}
+
+module.exports = { env, validateEnvironment };
