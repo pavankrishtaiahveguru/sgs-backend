@@ -405,6 +405,8 @@ async function buildQuote(
     resolvedItems.push({
       productId: product.id,
       variantId: product.variant_id || null,
+      categoryId: product.category_id || null,
+      subcategoryId: product.subcategory_id || null,
       name: product.name,
       variantName: product.variant_name || product.size || cartItem.variant || null,
       sku: product.variant_sku || product.sku,
@@ -440,6 +442,13 @@ async function buildQuote(
     if (subtotalPaise < rupeesToPaise(coupon.minimum_order_amount)) {
       throw new AppError("The coupon minimum order amount has not been reached.", 400);
     }
+    if (
+      coupon.maximum_order_amount !== null &&
+      coupon.maximum_order_amount !== undefined &&
+      subtotalPaise > rupeesToPaise(coupon.maximum_order_amount)
+    ) {
+      throw new AppError("The coupon is not valid for an order of this size.", 400);
+    }
     const usageCounts = await orderRepository.getCouponUsageCounts(
       coupon.id,
       userId,
@@ -455,15 +464,54 @@ async function buildQuote(
     ) {
       throw new AppError("This coupon has reached its usage limit.", 409);
     }
+    if (coupon.first_order_only && typeof orderRepository.getFirstOrderCount === "function") {
+      const firstOrderCount = await orderRepository.getFirstOrderCount(
+        userId,
+        input.guest?.mobile || null,
+        client,
+      );
+      if (firstOrderCount > 0) {
+        throw new AppError("This coupon is valid only for a customer's first order.", 409);
+      }
+    }
+    const productIds = resolvedItems.map((item) => item.productId);
+    const restrictions = typeof orderRepository.getCouponRestrictions === "function"
+      ? await orderRepository.getCouponRestrictions(
+          coupon.id,
+          productIds,
+          [],
+          [],
+          client,
+        )
+      : null;
+    // Only eligible cart items are discounted. Without restrictions every item
+    // qualifies. Minimum/maximum order amounts above still use the full cart.
+    const hasRestrictions = Boolean(
+      restrictions &&
+        (restrictions.product_rules ||
+          restrictions.category_rules ||
+          restrictions.subcategory_rules),
+    );
+    const eligibleProductIds = new Set(restrictions?.eligible_product_ids || []);
+    const eligibleItems = hasRestrictions
+      ? resolvedItems.filter((item) => eligibleProductIds.has(item.productId))
+      : resolvedItems;
+    if (eligibleItems.length === 0) {
+      throw new AppError("This coupon is not applicable to the selected products.", 400);
+    }
+    const eligibleSubtotalPaise = eligibleItems.reduce(
+      (total, item) => total + item.lineTotalPaise,
+      0,
+    );
     if (coupon.discount_type === "percentage") {
-      discountPaise = Math.round(subtotalPaise * Number(coupon.discount_value) / 100);
+      discountPaise = Math.round(eligibleSubtotalPaise * Number(coupon.discount_value) / 100);
     } else {
       discountPaise = rupeesToPaise(coupon.discount_value);
     }
-    if (coupon.maximum_discount !== null) {
+    if (coupon.maximum_discount !== null && coupon.maximum_discount !== undefined) {
       discountPaise = Math.min(discountPaise, rupeesToPaise(coupon.maximum_discount));
     }
-    discountPaise = Math.min(discountPaise, subtotalPaise);
+    discountPaise = Math.min(discountPaise, eligibleSubtotalPaise, subtotalPaise);
   }
   const taxPaise = 0;
   const hasCompleteWeight = resolvedItems.every(
@@ -532,9 +580,20 @@ async function buildQuote(
     );
   }
   const selectedOption = requestedOption?.available ? requestedOption : null;
-  const shippingPaise = selectedOption
+  let shippingPaise = selectedOption
     ? rupeesToPaise(selectedOption.amount)
     : null;
+  if (shippingPaise !== null && coupon?.free_shipping) {
+    // Free shipping changes the payable total but never changes the selected carrier.
+    shippingPaise = 0;
+  }
+  const quoteDeliveryOptions = coupon?.free_shipping
+    ? deliveryOptions.map((option) =>
+        option.available
+          ? { ...option, amount: "0.00" }
+          : option,
+      )
+    : deliveryOptions;
   const totalPaise = selectedOption
     ? subtotalPaise - discountPaise + shippingPaise + taxPaise
     : null;
@@ -562,7 +621,7 @@ async function buildQuote(
     selectionError: requestedDeliveryService && !selectedOption
       ? requestedOption?.reason || "The selected delivery service is unavailable."
       : null,
-    deliveryOptions,
+    deliveryOptions: quoteDeliveryOptions,
     quoteExpiresAt,
     shipmentWeightGrams: totalWeightGrams,
     dtdcServices,
@@ -594,6 +653,11 @@ async function createGuestOrder(input) {
   );
 }
 
+async function revokeGuestOrderAccessTokens(tokens) {
+  const tokenHashes = [...new Set(tokens.map(guestOrderTokenHash))];
+  await orderRepository.revokeGuestOrderAccess(tokenHashes);
+}
+
 async function createCheckoutOrder(actor, input) {
   if (!isConfigured || !razorpay) {
     throw new AppError("Razorpay is not configured on the server.", 503);
@@ -614,6 +678,14 @@ async function createCheckoutOrder(actor, input) {
     await client.query("BEGIN");
     if (isGuestOrder) {
       await orderRepository.lockGuestCheckout(actor.guestAccessTokenHash, client);
+      if (
+        await orderRepository.isGuestOrderTokenRevoked(
+          actor.guestAccessTokenHash,
+          client,
+        )
+      ) {
+        throw new AppError("This guest order session is no longer active.", 409);
+      }
     } else {
       await orderRepository.lockCustomerCheckout(actor.userId, client);
     }
@@ -906,7 +978,8 @@ function paymentBelongsToActor(payment, actor) {
   if (actor.guestAccessTokenHash) {
     return (
       payment.is_guest_order === true &&
-      payment.guest_access_token_hash === actor.guestAccessTokenHash
+      payment.guest_access_token_hash === actor.guestAccessTokenHash &&
+      !payment.guest_access_revoked_at
     );
   }
   return payment.user_id === actor.userId;
@@ -1149,6 +1222,7 @@ module.exports = {
   buildQuote,
   createCustomerOrder,
   createGuestOrder,
+  revokeGuestOrderAccessTokens,
   verifyCustomerPayment,
   verifyGuestPayment,
   getGuestOrder,

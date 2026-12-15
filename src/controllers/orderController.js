@@ -22,11 +22,14 @@ const getById = asyncHandler(async (request, response) => {
   });
 });
 
+const MANUAL_DELIVERY_STATUSES = ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"];
+
 const updateStatus = asyncHandler(async (request, response) => {
   const status = String(request.body.shipping_status || "").toUpperCase();
-  if (status !== "PROCESSING") {
+  const isManualDeliveryStatus = MANUAL_DELIVERY_STATUSES.includes(status);
+  if (status !== "PROCESSING" && !isManualDeliveryStatus) {
     throw new AppError(
-      "Admins can set Processing before shipment; courier milestones are updated from Delhivery tracking.",
+      "Admins can set Processing before shipment, and manual delivery progress for Rapido Local orders; carrier milestones come from carrier tracking.",
       400,
     );
   }
@@ -36,11 +39,18 @@ const updateStatus = asyncHandler(async (request, response) => {
   if (reason.length < 5 || reason.length > 500) {
     throw new AppError("Provide a reason between 5 and 500 characters.", 400);
   }
-  const order = await orderRepository.markOrderProcessing(
-    request.params.id,
-    request.admin.id,
-    reason,
-  );
+  const order = isManualDeliveryStatus
+    ? await orderRepository.markRapidoLocalStatus(
+        request.params.id,
+        request.admin.id,
+        status,
+        reason,
+      )
+    : await orderRepository.markOrderProcessing(
+        request.params.id,
+        request.admin.id,
+        reason,
+      );
   if (!order) throw new AppError("Order not found.", 404);
   success(response, "Order status updated successfully.", { order });
 });

@@ -448,6 +448,12 @@ PostgreSQL migrations are maintained in `src/database/migrations/` and applied b
 - Inventory transaction audit fields
 - Customer status/login fields
 - Order status history, Delhivery shipments, pickup requests, and tracking events
+- Guest bearer-token revocations; apply migration
+  `034_guest_order_access_revocation.sql` before deploying guest logout changes.
+
+Guest logout stores revoked token hashes separately from orders and guest-order
+access records. It does not delete or modify historical orders, payments,
+addresses, shipment data, or tracking history.
 
 ## Image storage
 

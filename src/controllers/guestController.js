@@ -12,6 +12,11 @@ const createOrder = asyncHandler(async (request, response) => {
   success(response, "Guest Razorpay order created.", result, 201);
 });
 
+const logout = asyncHandler(async (request, response) => {
+  await orderService.revokeGuestOrderAccessTokens(request.body.tokens);
+  success(response, "Guest session ended.");
+});
+
 const getOrderById = asyncHandler(async (request, response) => {
   const order = await orderService.getGuestOrder(
     request.params.id,
@@ -28,4 +33,10 @@ const verifyPayment = asyncHandler(async (request, response) => {
   success(response, "Guest payment verified successfully.", { order });
 });
 
-module.exports = { checkoutQuote, createOrder, getOrderById, verifyPayment };
+module.exports = {
+  checkoutQuote,
+  createOrder,
+  logout,
+  getOrderById,
+  verifyPayment,
+};

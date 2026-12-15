@@ -4,6 +4,7 @@ const { randomUUID } = require("node:crypto");
 const pool = require("../config/database");
 const { env } = require("../config/env");
 const AppError = require("../utils/appError");
+const { assertOrderCarrier } = require("../utils/orderCarrier");
 const orderTrackingRepository = require("../repositories/orderTrackingRepository");
 const { recordOperation } = require("./dtdcDiagnosticsService");
 const { createDtdcClient } = require("../integrations/dtdc/dtdcClient");
@@ -68,6 +69,7 @@ async function checkPincode(orderId) {
     throw new AppError("DTDC pincode integration is not configured.", 503);
   }
   const order = await getShipmentOrder(orderId);
+  assertOrderCarrier(order, "DTDC");
   const destinationPincode = normalizePincode(order.shipping_address?.postal_code);
   if (!destinationPincode) {
     throw new AppError("The order does not have a valid delivery pincode.", 400);

@@ -1,5 +1,6 @@
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
+const { resolveOrderCarrier } = require("../utils/orderCarrier");
 
 async function insertOrderStatusHistory({
   orderId,
@@ -93,6 +94,11 @@ async function getGuestOrderById(orderId, tokenHash) {
      WHERE o.id = $1
        AND o.is_guest_order = TRUE
        AND access.token_hash = $2
+       AND NOT EXISTS (
+         SELECT 1
+         FROM guest_access_token_revocations revoked
+         WHERE revoked.token_hash = access.token_hash
+       )
      GROUP BY o.id
      LIMIT 1`,
     [orderId, tokenHash],
@@ -109,6 +115,7 @@ async function getProductForCheckout(
 ) {
   const { rows } = await client.query(
     `SELECT p.id, p.name, p.slug, p.sku, p.price, p.active, p.stock,
+            p.category_id, p.subcategory_id,
             p.weight, p.weight_unit, p.rapido_local_delivery_price,
             EXISTS (
               SELECT 1 FROM product_variants active_variant
@@ -167,6 +174,11 @@ async function getExpiredPendingGuestOrder(tokenHash, fingerprint, client) {
     `SELECT o.id FROM orders o
      JOIN guest_order_access access ON access.order_id = o.id
      WHERE access.token_hash = $1
+       AND NOT EXISTS (
+         SELECT 1
+         FROM guest_access_token_revocations revoked
+         WHERE revoked.token_hash = access.token_hash
+       )
        AND o.is_guest_order = TRUE
        AND o.payment_status = 'PENDING'
        AND o.checkout_fingerprint = $2
@@ -238,12 +250,111 @@ async function getCouponUsageCounts(
   return rows[0];
 }
 
+async function getFirstOrderCount(userId, guestMobile, client = pool) {
+  if (!guestMobile) {
+    const { rows } = await client.query(
+      `SELECT COUNT(*)::INTEGER AS count
+       FROM orders
+       WHERE user_id = $1 AND payment_status = 'PAID'`,
+      [userId],
+    );
+    return rows[0].count;
+  }
+  const { rows } = await client.query(
+    `SELECT COUNT(*)::INTEGER AS count
+     FROM orders
+     WHERE is_guest_order = TRUE
+       AND guest_mobile = $1
+       AND payment_status = 'PAID'`,
+    [guestMobile],
+  );
+  return rows[0].count;
+}
+
+async function getCouponRestrictions(couponId, productIds, _categoryIds, _subcategoryIds, client = pool) {
+  // Eligibility is derived only from trusted database relationships. A cart
+  // product qualifies when its id, category or subcategory matches any rule
+  // configured for the coupon (rule types combine with OR).
+  try {
+    const { rows } = await client.query(
+      `SELECT
+         (SELECT COUNT(*)::INTEGER FROM coupon_products WHERE coupon_id = $1) AS product_rules,
+         (SELECT COUNT(*)::INTEGER FROM coupon_categories WHERE coupon_id = $1) AS category_rules,
+         (SELECT COUNT(*)::INTEGER FROM coupon_subcategories WHERE coupon_id = $1) AS subcategory_rules,
+         COALESCE((
+           SELECT ARRAY_AGG(p.id)
+           FROM products p
+           WHERE p.id = ANY($2::UUID[])
+             AND (
+               EXISTS (
+                 SELECT 1 FROM coupon_products cp
+                 WHERE cp.coupon_id = $1 AND cp.product_id = p.id
+               )
+               OR EXISTS (
+                 SELECT 1 FROM coupon_categories cc
+                 WHERE cc.coupon_id = $1 AND cc.category_id = p.category_id
+               )
+               OR EXISTS (
+                 SELECT 1 FROM coupon_subcategories cs
+                 WHERE cs.coupon_id = $1 AND cs.subcategory_id = p.subcategory_id
+               )
+             )
+         ), ARRAY[]::UUID[]) AS eligible_product_ids`,
+      [couponId, productIds],
+    );
+    return rows[0];
+  } catch (error) {
+    if (error.code === "42P01") return null;
+    throw error;
+  }
+}
+
 async function createGuestOrderAccess(orderId, tokenHash, client) {
   await client.query(
     `INSERT INTO guest_order_access (order_id, token_hash)
      VALUES ($1, $2)`,
     [orderId, tokenHash],
   );
+}
+
+async function revokeGuestOrderAccess(tokenHashes) {
+  if (!tokenHashes.length) return;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `SELECT pg_advisory_xact_lock(
+         hashtextextended('guest-checkout:' || tokens.token_hash::TEXT, 0)
+       )
+       FROM UNNEST($1::CHAR(64)[]) AS tokens(token_hash)
+       ORDER BY tokens.token_hash`,
+      [tokenHashes],
+    );
+    await client.query(
+      `INSERT INTO guest_access_token_revocations (token_hash)
+       SELECT token_hash
+       FROM UNNEST($1::CHAR(64)[]) AS tokens(token_hash)
+       ON CONFLICT (token_hash) DO NOTHING`,
+      [tokenHashes],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function isGuestOrderTokenRevoked(tokenHash, client = pool) {
+  const { rows } = await client.query(
+    `SELECT 1
+     FROM guest_access_token_revocations
+     WHERE token_hash = $1
+     LIMIT 1`,
+    [tokenHash],
+  );
+  return Boolean(rows[0]);
 }
 
 async function lockCustomerCheckout(userId, client) {
@@ -327,6 +438,11 @@ async function getPendingGuestOrderId(tokenHash, client = pool) {
      FROM orders o
      JOIN guest_order_access access ON access.order_id = o.id
      WHERE access.token_hash = $1
+       AND NOT EXISTS (
+         SELECT 1
+         FROM guest_access_token_revocations revoked
+         WHERE revoked.token_hash = access.token_hash
+       )
        AND o.is_guest_order = TRUE
        AND o.payment_status = 'PENDING'
        AND o.reservation_expires_at > NOW()
@@ -648,7 +764,12 @@ async function getPaymentByRazorpayOrder(
   const { rows } = await client.query(
     `SELECT p.*, o.user_id, o.order_number, o.total_amount,
             o.payment_status, o.shipping_status, o.reconciliation_status,
-            o.is_guest_order, access.token_hash AS guest_access_token_hash
+            o.is_guest_order, access.token_hash AS guest_access_token_hash,
+            EXISTS (
+              SELECT 1
+              FROM guest_access_token_revocations revoked
+              WHERE revoked.token_hash = access.token_hash
+            ) AS guest_access_revoked_at
      FROM payments p
      JOIN orders o ON o.id = p.order_id
      LEFT JOIN guest_order_access access ON access.order_id = o.id
@@ -1521,12 +1642,96 @@ async function markOrderProcessing(orderId, adminId, reason) {
   }
 }
 
+const RAPIDO_STATUS_SEQUENCE = [
+  "CONFIRMED",
+  "PROCESSING",
+  "SHIPPED",
+  "OUT_FOR_DELIVERY",
+  "DELIVERED",
+];
+const RAPIDO_STATUS_DESCRIPTIONS = {
+  SHIPPED: "Order handed over for local delivery.",
+  OUT_FOR_DELIVERY: "Order is out for local delivery.",
+  DELIVERED: "Order delivered by local delivery.",
+};
+
+// Manual delivery progress for Rapido Local orders. No carrier API is called and
+// no AWB or carrier tracking event is created; the change is recorded in the
+// order status history as an ADMIN action so customers see the real status.
+async function markRapidoLocalStatus(orderId, adminId, status, reason) {
+  if (!Object.hasOwn(RAPIDO_STATUS_DESCRIPTIONS, status)) {
+    throw new AppError("Unsupported manual delivery status.", 400);
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const order = await lockOrder(orderId, client);
+    if (!order) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    if (
+      resolveOrderCarrier(order) !== "RAPIDO" ||
+      order.delivery_method !== "LOCAL_MANUAL"
+    ) {
+      throw new AppError(
+        "Manual delivery status updates are only available for Rapido Local orders.",
+        409,
+      );
+    }
+    if (order.payment_status !== "PAID") {
+      throw new AppError("Only a paid order can be progressed for delivery.", 409);
+    }
+    if (order.shipping_status === status) {
+      await client.query("COMMIT");
+      return order;
+    }
+    const currentIndex = RAPIDO_STATUS_SEQUENCE.indexOf(order.shipping_status);
+    const targetIndex = RAPIDO_STATUS_SEQUENCE.indexOf(status);
+    if (currentIndex < 0 || currentIndex < RAPIDO_STATUS_SEQUENCE.indexOf("PROCESSING")) {
+      throw new AppError(
+        "Mark the order as processing before updating local delivery progress.",
+        409,
+      );
+    }
+    if (targetIndex <= currentIndex) {
+      throw new AppError("Delivery status can only move forward.", 409);
+    }
+    const { rows } = await client.query(
+      `UPDATE orders SET shipping_status = $2, updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [orderId, status],
+    );
+    await insertOrderStatusHistory({
+      orderId,
+      status,
+      source: "ADMIN",
+      description: RAPIDO_STATUS_DESCRIPTIONS[status],
+      actorId: adminId,
+      reason,
+      sourceKey: `admin-rapido:${orderId}:${status}`,
+      metadata: { delivery_method: "LOCAL_MANUAL" },
+    }, client);
+    await client.query("COMMIT");
+    return rows[0] || null;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
+  markRapidoLocalStatus,
   insertOrderStatusHistory,
   getAddressById,
   getProductForCheckout,
   getCoupon,
   getCouponUsageCounts,
+  getFirstOrderCount,
+  getCouponRestrictions,
   lockCustomerCheckout,
   lockGuestCheckout,
   findCheckoutOrder,
@@ -1535,6 +1740,8 @@ module.exports = {
   getPendingGuestOrderId,
   createOrder,
   createGuestOrderAccess,
+  revokeGuestOrderAccess,
+  isGuestOrderTokenRevoked,
   createOrderItems,
   reserveInventory,
   reserveCouponUsage,

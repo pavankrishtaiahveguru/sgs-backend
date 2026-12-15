@@ -1,5 +1,6 @@
 const { createHash, randomUUID, timingSafeEqual } = require("node:crypto");
 const AppError = require("../utils/appError");
+const { assertOrderCarrier } = require("../utils/orderCarrier");
 const { env } = require("../config/env");
 const orderTrackingRepository = require("../repositories/orderTrackingRepository");
 const { parseScanPush } = require("./delhiveryTracking");
@@ -285,6 +286,7 @@ async function checkOrderServiceability(
 ) {
   const order = await orderTrackingRepository.getShipmentOrder(orderId);
   if (!order) throw new AppError("Order not found.", 404);
+  assertOrderCarrier(order, "DELHIVERY");
   if (!env.delhiveryPickupLocation) {
     throw new AppError("The Delhivery pickup location is not configured.", 503);
   }
@@ -321,6 +323,7 @@ async function checkOrderServiceability(
 async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()) {
   const order = await orderTrackingRepository.getShipmentOrder(orderId);
   if (!order) throw new AppError("Order not found.", 404);
+  assertOrderCarrier(order, "DELHIVERY");
   if (order.payment_status !== "PAID") {
     throw new AppError("A Delhivery shipment can only be created for a paid order.", 409);
   }
@@ -491,7 +494,7 @@ async function resolveUnknownOrderShipment(
 }
 
 async function getOrderShippingLabel(orderId, client = getDefaultDelhiveryClient()) {
-  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
+  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId, "DELHIVERY");
   if (!shipment) throw new AppError("A Delhivery shipment has not been created.", 404);
   if (shipment.creation_status !== "CREATED" || !shipment.awb) {
     throw new AppError("The Delhivery shipment does not have a confirmed waybill.", 409);
@@ -580,7 +583,7 @@ async function requestPickup({ adminId, pickupDate, pickupTime }, client = getDe
 }
 
 async function refreshOrderTracking(orderId) {
-  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
+  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId, "DELHIVERY");
   if (!shipment) throw new AppError("A Delhivery shipment has not been created.", 404);
   await recordOperation({
     operationName: "TRACKING_REFRESH",

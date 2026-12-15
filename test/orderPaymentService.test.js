@@ -5,6 +5,7 @@ const { createHash, createHmac } = require("node:crypto");
 const os = require("node:os");
 const path = require("node:path");
 const { env, validateEnvironment } = require("../src/config/env");
+const { createCouponSchema, updateCouponSchema } = require("../src/validators/couponValidators");
 
 const state = {};
 const pool = {
@@ -59,8 +60,35 @@ const repository = {
     state.lastCouponUsageGuestMobile = guestMobile;
     return state.couponUsageCounts;
   },
+  async getFirstOrderCount() {
+    return state.firstOrderCount || 0;
+  },
+  async getCouponRestrictions(_couponId, productIds) {
+    if (state.couponRestrictions) return state.couponRestrictions;
+    const rules = state.couponRules || { products: [], categories: [], subcategories: [] };
+    const catalog = [state.baseProduct, state.variantProduct, ...Object.values(state.products || {})]
+      .filter(Boolean);
+    const eligible = [...new Set(
+      catalog
+        .filter((product) => productIds.includes(product.id))
+        .filter((product) =>
+          rules.products.includes(product.id) ||
+          rules.categories.includes(product.category_id) ||
+          rules.subcategories.includes(product.subcategory_id))
+        .map((product) => product.id),
+    )];
+    return {
+      product_rules: rules.products.length,
+      category_rules: rules.categories.length,
+      subcategory_rules: rules.subcategories.length,
+      eligible_product_ids: eligible,
+    };
+  },
   async lockCustomerCheckout() {},
   async lockGuestCheckout() {},
+  async isGuestOrderTokenRevoked(tokenHash) {
+    return state.revokedGuestTokenHash === tokenHash;
+  },
   async getExpiredPendingOrderForFingerprint() {
     return null;
   },
@@ -349,6 +377,7 @@ beforeEach(() => {
     order: null,
     createdOrderInput: null,
     guestTokenHash: null,
+    revokedGuestTokenHash: null,
     payments: [],
     payment: null,
     baseProduct: {
@@ -386,6 +415,9 @@ beforeEach(() => {
       maximum_discount: null,
     },
     couponUsageCounts: { customer_count: 0, total_count: 0 },
+    firstOrderCount: 0,
+    couponRestrictions: null,
+    couponRules: null,
     pendingOrderId: null,
     lastProductLookup: null,
     lastGuestTokenHash: null,
@@ -419,6 +451,109 @@ test("checkout quote uses the database product and rejects missing variants", as
     }),
     (error) => error.statusCode === 409,
   );
+});
+
+test("shipment weight multiplies a single stored product weight by quantity", async () => {
+  state.baseProduct.weight = 250;
+  state.baseProduct.weight_unit = "g";
+
+  const singleUnit = await orderService.buildQuote("customer-1", checkoutInput);
+  const multipleUnits = await orderService.buildQuote("customer-1", {
+    ...checkoutInput,
+    items: [{ slug: "test-product", quantity: 3 }],
+  });
+
+  assert.equal(singleUnit.shipmentWeightGrams, 250);
+  assert.equal(multipleUnits.shipmentWeightGrams, 750);
+});
+
+test("mixed-category shipment weights include every product and persist the total", async () => {
+  state.baseProduct.weight = 250;
+  state.baseProduct.weight_unit = "g";
+  state.baseProduct.category_id = "category-a";
+  state.products["product-b"] = {
+    id: "product-b-id",
+    name: "Product B",
+    price: "100.00",
+    rapido_local_delivery_price: "0.00",
+    stock: 10,
+    active: true,
+    category_id: "category-b",
+    subcategory_id: "subcategory-b",
+    weight: "100",
+    weight_unit: "g",
+  };
+  state.products["product-c"] = {
+    id: "product-c-id",
+    name: "Product C",
+    price: "200.00",
+    rapido_local_delivery_price: "0.00",
+    stock: 10,
+    active: true,
+    category_id: "category-c",
+    subcategory_id: "subcategory-c",
+    weight: "0.5",
+    weight_unit: "kg",
+  };
+
+  const input = {
+    ...checkoutInput,
+    items: [
+      { slug: "test-product", quantity: 2 },
+      { slug: "product-b", quantity: 3 },
+      { slug: "product-c", quantity: 1 },
+    ],
+  };
+  const quote = await orderService.buildQuote("customer-1", input);
+
+  assert.deepEqual(
+    quote.items.map((item) => item.shipmentWeightGrams),
+    [500, 300, 500],
+  );
+  assert.equal(quote.shipmentWeightGrams, 1300);
+
+  await orderService.createCustomerOrder("customer-1", input);
+  assert.equal(state.createdOrderInput.packageWeightGrams, 1300);
+});
+
+test("variant shipment weight inherits its parent product weight", async () => {
+  state.baseProduct.weight = "0.25";
+  state.baseProduct.weight_unit = "kg";
+  state.variantProduct.weight = state.baseProduct.weight;
+  state.variantProduct.weight_unit = state.baseProduct.weight_unit;
+
+  const quote = await orderService.buildQuote("customer-1", {
+    ...checkoutInput,
+    items: [{
+      slug: "test-product",
+      variant_id: state.variantProduct.variant_id,
+      quantity: 2,
+    }],
+  });
+
+  assert.equal(quote.items[0].variantId, state.variantProduct.variant_id);
+  assert.equal(quote.items[0].shipmentWeightGrams, 500);
+  assert.equal(quote.shipmentWeightGrams, 500);
+});
+
+test("missing and invalid product weights produce no shipment weight", async () => {
+  for (const [weight, weightUnit] of [
+    [null, null],
+    ["invalid", "g"],
+    [0, "g"],
+  ]) {
+    state.baseProduct.weight = weight;
+    state.baseProduct.weight_unit = weightUnit;
+    const quote = await orderService.buildQuote("customer-1", checkoutInput);
+
+    assert.equal(quote.items[0].shipmentWeightGrams, null);
+    assert.equal(quote.shipmentWeightGrams, null);
+    assert.ok(
+      quote.deliveryOptions
+        .filter((option) => option.carrier === "DELHIVERY" || option.carrier === "DTDC")
+        .every((option) => !option.available),
+    );
+  }
 });
 
 test("checkout requires a selected variant for products with variants", async () => {
@@ -696,6 +831,130 @@ test("guest coupon limits are counted by the guest contact number", async () => 
   assert.equal(state.lastCouponUsageGuestMobile, "+919876543210");
 });
 
+test("percentage coupons enforce caps and backend-calculated totals", async () => {
+  state.coupon = {
+    id: "coupon-percent",
+    code: "PERCENT",
+    minimum_order_amount: "1000",
+    maximum_order_amount: "2000",
+    per_customer_limit: 1,
+    usage_limit: null,
+    discount_type: "percentage",
+    discount_value: "20",
+    maximum_discount: "200",
+    first_order_only: false,
+    free_shipping: false,
+  };
+  const quote = await orderService.buildQuote(null, {
+    items: [{ slug: "test-product", quantity: 1 }],
+    guest: { name: "Guest Customer", mobile: "+919876543210" },
+    delivery_pincode: "503111",
+    delivery_service: "RAPIDO_LOCAL",
+    coupon_code: "PERCENT",
+  });
+  assert.equal(quote.discount, "200.00");
+  assert.equal(quote.total, "1299.00");
+
+  state.coupon.minimum_order_amount = "2000";
+  await assert.rejects(
+    orderService.buildQuote(null, {
+      items: [{ slug: "test-product", quantity: 1 }],
+      delivery_pincode: "503111",
+      coupon_code: "PERCENT",
+    }),
+    (error) => error.statusCode === 400,
+  );
+
+  state.coupon.minimum_order_amount = "1000";
+  state.coupon.maximum_order_amount = "100";
+  await assert.rejects(
+    orderService.buildQuote(null, {
+      items: [{ slug: "test-product", quantity: 1 }],
+      delivery_pincode: "503111",
+      coupon_code: "PERCENT",
+    }),
+    (error) => error.statusCode === 400,
+  );
+});
+
+test("first-order and applicable-product coupon restrictions are enforced", async () => {
+  state.coupon = {
+    id: "coupon-restricted",
+    code: "FIRST",
+    minimum_order_amount: "0",
+    maximum_order_amount: null,
+    per_customer_limit: 1,
+    usage_limit: null,
+    discount_type: "fixed",
+    discount_value: "25",
+    maximum_discount: null,
+    first_order_only: true,
+    free_shipping: false,
+  };
+  state.firstOrderCount = 1;
+  await assert.rejects(
+    orderService.buildQuote("customer-1", {
+      items: [{ slug: "test-product", quantity: 1 }],
+      address_id: "address-1",
+      coupon_code: "FIRST",
+    }),
+    (error) => error.statusCode === 409,
+  );
+
+  state.firstOrderCount = 0;
+  state.couponRules = { products: ["some-other-product"], categories: [], subcategories: [] };
+  await assert.rejects(
+    orderService.buildQuote("customer-1", {
+      items: [{ slug: "test-product", quantity: 1 }],
+      address_id: "address-1",
+      coupon_code: "FIRST",
+    }),
+    (error) => error.statusCode === 400,
+  );
+});
+
+test("free shipping reduces only shipping and keeps coupon removal/reapplication secure", async () => {
+  state.coupon = {
+    id: "coupon-free",
+    code: "FREESHIP",
+    minimum_order_amount: "0",
+    maximum_order_amount: null,
+    per_customer_limit: 1,
+    usage_limit: null,
+    discount_type: "fixed",
+    discount_value: "10",
+    maximum_discount: null,
+    first_order_only: false,
+    free_shipping: true,
+  };
+  state.baseProduct.rapido_local_delivery_price = "75.00";
+  const applied = await orderService.buildQuote(null, {
+    items: [{ slug: "test-product", quantity: 1 }],
+    guest: { name: "Guest Customer", mobile: "+919876543210" },
+    delivery_pincode: "503111",
+    delivery_service: "RAPIDO_LOCAL",
+    coupon_code: "FREESHIP",
+  });
+  assert.equal(applied.discount, "10.00");
+  assert.equal(applied.shipping, "0.00");
+  assert.equal(applied.total, "1489.00");
+  assert.equal(
+    applied.deliveryOptions.find((option) => option.service === "RAPIDO_LOCAL").amount,
+    "0.00",
+  );
+
+  state.coupon = null;
+  const removed = await orderService.buildQuote(null, {
+    items: [{ slug: "test-product", quantity: 1 }],
+    guest: { name: "Guest Customer", mobile: "+919876543210" },
+    delivery_pincode: "503111",
+    delivery_service: "RAPIDO_LOCAL",
+  });
+  assert.equal(removed.discount, "0.00");
+  assert.equal(removed.shipping, "75.00");
+  assert.equal(removed.total, "1574.00");
+});
+
 test("checkout reserves inventory and commits before creating the Razorpay order", async () => {
   const result = await orderService.createCustomerOrder("customer-1", {
     ...checkoutInput,
@@ -751,6 +1010,23 @@ test("guest checkout creates an unlinked guest order with a hashed tracking toke
   );
   assert.equal(result.order.id, state.order.id);
   assert.equal("guest_access_token" in result, false);
+});
+
+test("revoked guest checkout tokens cannot be reused to create orders", async () => {
+  state.revokedGuestTokenHash = createHash("sha256")
+    .update(guestAccessToken)
+    .digest("hex");
+
+  await assert.rejects(
+    orderService.createGuestOrder(guestCheckoutInput),
+    (error) =>
+      error.statusCode === 409 &&
+      error.message === "This guest order session is no longer active.",
+  );
+
+  assert.equal(state.order, null);
+  assert.equal(state.providerOrderCount, 0);
+  assert.equal(state.createdOrderInput, null);
 });
 
 test("duplicate guest order requests reuse the existing pending Razorpay order", async () => {
@@ -1142,4 +1418,150 @@ test("production environment requires live Razorpay credentials and webhook secr
       process.env.UPLOAD_DIR = previous.uploadDirSetting;
     }
   }
+});
+
+// --- Eligible-item coupon discount regression tests -------------------------
+function mixedCartProducts() {
+  state.products = {
+    "product-a": { ...state.baseProduct, id: "product-a", slug: "product-a", price: "1000.00", category_id: "cat-1", subcategory_id: "sub-1" },
+    "product-b": { ...state.baseProduct, id: "product-b", slug: "product-b", price: "1000.00", category_id: "cat-2", subcategory_id: "sub-2" },
+  };
+}
+
+function restrictedCoupon(overrides = {}) {
+  return {
+    id: "coupon-restricted",
+    code: "TEST10",
+    minimum_order_amount: "0",
+    maximum_order_amount: null,
+    per_customer_limit: 1,
+    usage_limit: null,
+    discount_type: "percentage",
+    discount_value: "10",
+    maximum_discount: null,
+    first_order_only: false,
+    free_shipping: false,
+    ...overrides,
+  };
+}
+
+function quoteCart(items) {
+  return orderService.buildQuote(null, {
+    items,
+    guest: { name: "Guest Customer", mobile: "+919876543210" },
+    delivery_pincode: "503111",
+    delivery_service: "RAPIDO_LOCAL",
+    coupon_code: "TEST10",
+  });
+}
+
+const cartAB = [
+  { slug: "product-a", quantity: 1 },
+  { slug: "product-b", quantity: 1 },
+];
+
+test("percentage restricted coupon discounts only the eligible product", async () => {
+  mixedCartProducts();
+  state.coupon = restrictedCoupon();
+  state.couponRules = { products: ["product-a"], categories: [], subcategories: [] };
+  const quote = await quoteCart(cartAB);
+  assert.equal(quote.subtotal, "2000.00");
+  assert.equal(quote.discount, "100.00");
+  assert.equal(quote.total, "1900.00");
+});
+
+test("fixed restricted coupon is limited to the eligible subtotal", async () => {
+  mixedCartProducts();
+  state.couponRules = { products: ["product-a"], categories: [], subcategories: [] };
+  state.coupon = restrictedCoupon({ discount_type: "fixed", discount_value: "500" });
+  assert.equal((await quoteCart(cartAB)).discount, "500.00");
+  state.coupon = restrictedCoupon({ discount_type: "fixed", discount_value: "1500" });
+  const capped = await quoteCart(cartAB);
+  assert.equal(capped.discount, "1000.00");
+  assert.equal(capped.total, "1000.00");
+});
+
+test("maximum discount cap applies to the eligible-item discount", async () => {
+  mixedCartProducts();
+  state.couponRules = { products: ["product-a", "product-b"], categories: [], subcategories: [] };
+  state.coupon = restrictedCoupon({ discount_value: "20", maximum_discount: "250" });
+  const quote = await quoteCart([{ slug: "product-a", quantity: 2 }]);
+  assert.equal(quote.subtotal, "2000.00");
+  assert.equal(quote.discount, "250.00");
+});
+
+test("coupon with no eligible cart items is rejected", async () => {
+  mixedCartProducts();
+  state.coupon = restrictedCoupon();
+  state.couponRules = { products: ["product-z"], categories: ["cat-9"], subcategories: [] };
+  await assert.rejects(
+    quoteCart(cartAB),
+    (error) => error.statusCode === 400 && /not applicable/i.test(error.message),
+  );
+});
+
+test("unrestricted coupons still discount the whole cart", async () => {
+  mixedCartProducts();
+  state.coupon = restrictedCoupon();
+  state.couponRules = null;
+  const quote = await quoteCart(cartAB);
+  assert.equal(quote.discount, "200.00");
+  assert.equal(quote.total, "1800.00");
+});
+
+test("category and subcategory restrictions use database relationships and combine with OR", async () => {
+  mixedCartProducts();
+  state.coupon = restrictedCoupon();
+  state.couponRules = { products: [], categories: ["cat-2"], subcategories: [] };
+  assert.equal((await quoteCart(cartAB)).discount, "100.00");
+  state.couponRules = { products: [], categories: [], subcategories: ["sub-1"] };
+  assert.equal((await quoteCart(cartAB)).discount, "100.00");
+  state.couponRules = { products: [], categories: ["cat-1"], subcategories: ["sub-2"] };
+  assert.equal((await quoteCart(cartAB)).discount, "200.00");
+  state.couponRules = { products: ["product-a"], categories: ["cat-2"], subcategories: [] };
+  assert.equal((await quoteCart(cartAB)).discount, "200.00");
+});
+
+test("restricted coupons use the selected variant price and quantity", async () => {
+  mixedCartProducts();
+  state.coupon = restrictedCoupon();
+  state.couponRules = { products: ["product-1"], categories: [], subcategories: [] };
+  const quote = await quoteCart([
+    { slug: "test-product", variant: "Small", variant_id: state.variantProduct.variant_id, quantity: 3 },
+    { slug: "product-b", quantity: 1 },
+  ]);
+  assert.equal(quote.items[0].unitPrice, "20.00");
+  assert.equal(quote.subtotal, "1060.00");
+  assert.equal(quote.discount, "6.00");
+});
+
+test("free shipping keeps the eligible-item discount and zeroes only shipping", async () => {
+  mixedCartProducts();
+  state.products["product-a"].rapido_local_delivery_price = "50.00";
+  state.products["product-b"].rapido_local_delivery_price = "50.00";
+  state.coupon = restrictedCoupon({ free_shipping: true });
+  state.couponRules = { products: ["product-a"], categories: [], subcategories: [] };
+  const quote = await quoteCart(cartAB);
+  assert.equal(quote.discount, "100.00");
+  assert.equal(quote.shipping, "0.00");
+  assert.equal(quote.total, "1900.00");
+});
+
+test("percentage coupon values are validated between 0 and 100", () => {
+  const base = { code: "PCT", discount_type: "percentage" };
+  for (const value of [10, 100]) {
+    assert.equal(createCouponSchema.safeParse({ ...base, discount_value: value }).success, true);
+  }
+  for (const value of [100.01, 0, -5]) {
+    assert.equal(createCouponSchema.safeParse({ ...base, discount_value: value }).success, false);
+  }
+  assert.equal(
+    updateCouponSchema.safeParse({ discount_type: "percentage", discount_value: 100.01 }).success,
+    false,
+  );
+  assert.equal(
+    updateCouponSchema.safeParse({ discount_type: "percentage", discount_value: 100 }).success,
+    true,
+  );
+  assert.equal(createCouponSchema.safeParse({ code: "FIXED", discount_type: "fixed", discount_value: 500 }).success, true);
 });

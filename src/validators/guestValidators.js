@@ -135,8 +135,16 @@ const guestOrderIdParamsSchema = z.object({
   id: z.string().uuid("Order ID must be a valid UUID."),
 });
 
+const guestLogoutSchema = z.object({
+  tokens: z
+    .array(z.string().regex(/^[a-f\d]{64}$/i))
+    .min(1)
+    .max(1000),
+});
+
 module.exports = {
   guestCheckoutQuoteSchema,
   guestOrderSchema,
   guestOrderIdParamsSchema,
+  guestLogoutSchema,
 };

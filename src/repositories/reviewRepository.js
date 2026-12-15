@@ -44,6 +44,11 @@ async function guestOrderContainsProduct(orderId, tokenHash, productId) {
      WHERE o.id = $1
        AND o.is_guest_order = TRUE
        AND access.token_hash = $2
+       AND NOT EXISTS (
+         SELECT 1
+         FROM guest_access_token_revocations revoked
+         WHERE revoked.token_hash = access.token_hash
+       )
        AND oi.product_id = $3
        AND o.payment_status IN ('PAID', 'PARTIALLY_REFUNDED')
        AND o.shipping_status NOT IN ('CANCELLED', 'RETURNED')

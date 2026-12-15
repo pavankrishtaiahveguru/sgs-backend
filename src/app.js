@@ -31,6 +31,7 @@ const paymentController = require("./controllers/paymentController");
 const adminOrderRoutes = require("./routes/adminOrderRoutes");
 const delhiveryController = require("./controllers/delhiveryController");
 const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const adminCouponRoutes = require("./routes/adminCouponRoutes");
 const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
 
 const app = express();
@@ -233,6 +234,18 @@ app.use(
   authMiddleware,
   adminMiddleware,
   adminDashboardRoutes,
+);
+app.use(
+  "/api/admin/coupons",
+  authMiddleware,
+  adminMiddleware,
+  adminCouponRoutes,
+);
+app.use(
+  "/admin/coupons",
+  authMiddleware,
+  adminMiddleware,
+  adminCouponRoutes,
 );
 app.use("/api/admin", authMiddleware, adminMiddleware);
 app.use(notFound);

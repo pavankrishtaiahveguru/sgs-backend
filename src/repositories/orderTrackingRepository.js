@@ -1,5 +1,6 @@
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
+const { assertOrderCarrier } = require("../utils/orderCarrier");
 
 const statusRank = {
   PENDING: -1,
@@ -60,6 +61,13 @@ async function getTrackingDetails(orderId, { admin = false } = {}) {
     ),
   ]);
   const shipment = shipmentResult.rows[0] || null;
+  if (!admin) {
+    // Admin reasons and actor IDs are internal and never sent to customers.
+    for (const entry of timelineResult.rows) {
+      delete entry.reason;
+      delete entry.actor_id;
+    }
+  }
   if (shipment && !admin) {
     delete shipment.last_error;
     delete shipment.external_order_reference;
@@ -83,6 +91,7 @@ async function getShipmentOrder(orderId) {
   const { rows } = await pool.query(
     `SELECT o.id, o.order_number, o.payment_status, o.shipping_status,
             o.total_amount, o.package_weight_grams, o.shipping_address,
+            o.shipping_carrier, o.shipping_service, o.delivery_method,
             COALESCE(
               o.payment_method,
               (
@@ -125,11 +134,14 @@ async function reserveShipmentCreation(orderId, requestFingerprint) {
   try {
     await client.query("BEGIN");
     const { rows: orderRows } = await client.query(
-      "SELECT id, order_number, payment_status, shipping_status FROM orders WHERE id = $1 FOR UPDATE",
+      `SELECT id, order_number, payment_status, shipping_status,
+              shipping_carrier, shipping_service, delivery_method
+       FROM orders WHERE id = $1 FOR UPDATE`,
       [orderId],
     );
     const order = orderRows[0];
     if (!order) throw new AppError("Order not found.", 404);
+    assertOrderCarrier(order, "DELHIVERY");
     if (order.payment_status !== "PAID") {
       throw new AppError("A Delhivery shipment can only be created for a paid order.", 409);
     }
@@ -137,9 +149,15 @@ async function reserveShipmentCreation(orderId, requestFingerprint) {
       throw new AppError("This order is not eligible for shipment creation.", 409);
     }
     const { rows: existingRows } = await client.query(
-      "SELECT creation_status FROM order_shipments WHERE order_id = $1 FOR UPDATE",
+      "SELECT creation_status, provider FROM order_shipments WHERE order_id = $1 FOR UPDATE",
       [orderId],
     );
+    if (existingRows[0] && existingRows[0].provider !== "DELHIVERY") {
+      throw new AppError(
+        "This order already has a shipment record with another delivery partner.",
+        409,
+      );
+    }
     if (
       existingRows[0] &&
       existingRows[0].creation_status !== "FAILED"
@@ -223,7 +241,7 @@ async function resolveUnknownShipment(orderId, adminId, { awb, reason }) {
       `SELECT s.id, s.creation_status, s.updated_at, o.shipping_status
        FROM order_shipments s
        JOIN orders o ON o.id = s.order_id
-       WHERE s.order_id = $1
+       WHERE s.order_id = $1 AND s.provider = 'DELHIVERY'
        FOR UPDATE OF s, o`,
       [orderId],
     );
@@ -274,15 +292,16 @@ async function resolveUnknownShipment(orderId, adminId, { awb, reason }) {
   }
 }
 
-async function getShipmentByOrderId(orderId) {
+async function getShipmentByOrderId(orderId, provider = null) {
   const { rows } = await pool.query(
     `SELECT s.*, p.status AS pickup_request_status, p.pickup_date,
             p.pickup_time, p.expected_package_count, p.provider_reference
      FROM order_shipments s
      LEFT JOIN delhivery_pickup_requests p ON p.id = s.pickup_request_id
      WHERE s.order_id = $1
+       AND ($2::text IS NULL OR s.provider = $2::text)
      LIMIT 1`,
-    [orderId],
+    [orderId, provider],
   );
   return rows[0] || null;
 }
@@ -419,7 +438,7 @@ async function applyTrackingEvent(event) {
               o.payment_status, o.shipping_status
        FROM order_shipments s
        JOIN orders o ON o.id = s.order_id
-       WHERE s.awb = $1
+       WHERE s.awb = $1 AND s.provider = 'DELHIVERY'
        FOR UPDATE OF s, o`,
       [event.awb],
     );

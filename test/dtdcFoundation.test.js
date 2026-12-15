@@ -30,6 +30,7 @@ test("converts grams to kilograms without inventing package weight", () => {
   assert.equal(gramsToKilograms(250), "0.25");
   assert.equal(gramsToKilograms(500), "0.5");
   assert.equal(gramsToKilograms(1000), "1");
+  assert.equal(gramsToKilograms(1300), "1.3");
   assert.equal(gramsToKilograms(1500), "1.5");
   assert.throws(
     () => gramsToKilograms(null),
@@ -94,6 +95,7 @@ test("requires success true and validates individual booking consignment results
   assert.equal(accepted.consignments.length, 1);
   assert.equal(accepted.consignments[0].success, true);
   assert.equal(accepted.consignments[0].awb, "AWB-1");
+  assert.equal(accepted.consignments[0].chargeable_weight, "1.25");
 
   const rejected = normalizeBookingResponse({
     consignments: [{ success: false, reference_number: null }],

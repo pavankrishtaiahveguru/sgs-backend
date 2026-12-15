@@ -11,6 +11,7 @@ const {
   guestCheckoutQuoteSchema,
   guestOrderSchema,
   guestOrderIdParamsSchema,
+  guestLogoutSchema,
 } = require("../validators/guestValidators");
 const { paymentVerifySchema } = require("../validators/paymentValidators");
 
@@ -27,6 +28,12 @@ router.post(
   guestOrderLimiter,
   validate(guestOrderSchema),
   guestController.createOrder,
+);
+router.post(
+  "/logout",
+  guestTrackingLimiter,
+  validate(guestLogoutSchema),
+  guestController.logout,
 );
 router.get(
   "/orders/:id/invoice",

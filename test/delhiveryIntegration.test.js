@@ -243,6 +243,32 @@ test("maps the stored TN005 order weight to numeric Delhivery grams", () => {
   }
 });
 
+test("sends a stored multi-product package total to Delhivery without recalculating it", () => {
+  const prepared = prepareManifestPayload({
+    order_number: "SGS-MULTI-PRODUCT-WEIGHT",
+    total_amount: "2500.00",
+    package_weight_grams: "1300.000",
+    payment_method: "upi",
+    customer_name: "Test Customer",
+    customer_mobile: "9876543210",
+    shipping_address: {
+      address_line_1: "Test Address",
+      city: "Kamareddy",
+      state: "Telangana",
+      postal_code: "503111",
+      country: "India",
+    },
+    items: [
+      { product_name: "Product A", quantity: 2 },
+      { product_name: "Product B", quantity: 3 },
+      { product_name: "Product C", quantity: 1 },
+    ],
+  }, "Test Pickup");
+
+  assert.equal(prepared.payload.shipments[0].weight, 1300);
+  assert.equal(prepared.payload.shipments[0].quantity, "6");
+});
+
 test("does not multiply or convert the already-total stored order weight", () => {
   const prepared = prepareManifestPayload({
     order_number: "SGS-TN005-STORED-TOTAL",
