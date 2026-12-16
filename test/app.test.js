@@ -439,3 +439,18 @@ test("category admin API rejects authenticated non-admin users", async () => {
   assert.equal(body.success, false);
   assert.equal(body.message, "Administrator access is required.");
 });
+
+test("admin notice endpoints reject unauthenticated requests", async () => {
+  for (const [method, path] of [
+    ["GET", "/api/admin/notices"],
+    ["PUT", "/api/admin/notices"],
+    ["PATCH", "/api/admin/notices/status"],
+  ]) {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: method === "GET" ? undefined : "{}",
+    });
+    assert.equal(response.status, 401, `${method} ${path}`);
+  }
+});

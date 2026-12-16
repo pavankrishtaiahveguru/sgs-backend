@@ -881,3 +881,74 @@ test("public filter facets apply parameterized category and subcategory scope", 
   assert.deepEqual(facets.priceRange, { min: 0, max: 0 });
   assert.equal(facets.totalProducts, 0);
 });
+
+test("public product search matches name and SKU case-insensitively with bound parameters", async (t) => {
+  const originalQuery = pool.query;
+  const statements = [];
+  pool.query = async (sql, params = []) => {
+    const statement = sql.replace(/\s+/g, " ").trim();
+    statements.push({ statement, params });
+    if (statement.startsWith("SELECT COUNT(*)")) return { rows: [{ total: 0 }] };
+    return { rows: [] };
+  };
+  t.after(() => {
+    pool.query = originalQuery;
+  });
+
+  const hostile = "JH001'; DROP TABLE products; --";
+  await productRepository.getAllProducts({
+    includeInactive: false,
+    search: hostile,
+    page: 1,
+    limit: 8,
+  });
+
+  const productQuery = statements.find(({ statement }) =>
+    statement.startsWith("SELECT p.id,"),
+  );
+  // Partial, case-insensitive match on both name and SKU.
+  assert.match(productQuery.statement, /STRPOS\(LOWER\(p\.name\), LOWER\(\$1::TEXT\)\) > 0/);
+  assert.match(productQuery.statement, /STRPOS\(LOWER\(COALESCE\(p\.sku, ''\)\), LOWER\(\$1::TEXT\)\) > 0/);
+  // Only active, publicly visible products.
+  assert.match(productQuery.statement, /p\.active = TRUE AND c\.active = TRUE AND \(p\.subcategory_id IS NULL OR s\.active = TRUE\)/);
+  // Result limit is bound, and user input is never interpolated into SQL.
+  assert.match(productQuery.statement, /LIMIT \$2 OFFSET \$3/);
+  assert.deepEqual(productQuery.params, [hostile, 8, 0]);
+  assert.ok(!productQuery.statement.includes("DROP TABLE"));
+});
+
+test("public product search also matches subcategory names without duplicating products", async (t) => {
+  const originalQuery = pool.query;
+  const statements = [];
+  pool.query = async (sql, params = []) => {
+    const statement = sql.replace(/\s+/g, " ").trim();
+    statements.push({ statement, params });
+    if (statement.startsWith("SELECT COUNT(*)")) return { rows: [{ total: 0 }] };
+    return { rows: [] };
+  };
+  t.after(() => {
+    pool.query = originalQuery;
+  });
+
+  await productRepository.getAllProducts({
+    includeInactive: false,
+    search: "Jhumka",
+    page: 1,
+    limit: 8,
+  });
+
+  for (const { statement, params } of statements) {
+    // Case-insensitive partial match on the subcategory, bound as one parameter
+    // shared with the name and SKU conditions (any of them may match).
+    assert.match(statement, /STRPOS\(LOWER\(COALESCE\(s\.name, ''\)\), LOWER\(\$1::TEXT\)\) > 0/);
+    assert.match(statement, /STRPOS\(LOWER\(p\.name\), LOWER\(\$1::TEXT\)\) > 0 OR/);
+    assert.match(statement, /STRPOS\(LOWER\(COALESCE\(p\.sku, ''\)\), LOWER\(\$1::TEXT\)\) > 0/);
+    assert.equal(params[0], "Jhumka");
+    // Products have one subcategory (products.subcategory_id -> subcategories.id),
+    // so a plain LEFT JOIN yields one row per product: no DISTINCT/GROUP BY needed.
+    assert.match(statement, /LEFT JOIN subcategories s ON s\.id = p\.subcategory_id/);
+    assert.doesNotMatch(statement, /JOIN product_subcategories|UNNEST/i);
+    // Inactive products and inactive subcategories stay hidden.
+    assert.match(statement, /p\.active = TRUE AND c\.active = TRUE AND \(p\.subcategory_id IS NULL OR s\.active = TRUE\)/);
+  }
+});

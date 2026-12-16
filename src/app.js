@@ -18,6 +18,8 @@ const adminInventoryRoutes = require("./routes/adminInventoryRoutes");
 const productRoutes = require("./routes/productRoutes");
 const bannerRoutes = require("./routes/bannerRoutes");
 const adminBannerRoutes = require("./routes/adminBannerRoutes");
+const noticeRoutes = require("./routes/noticeRoutes");
+const adminNoticeRoutes = require("./routes/adminNoticeRoutes");
 const reelRoutes = require("./routes/reelRoutes");
 const adminReelRoutes = require("./routes/adminReelRoutes");
 const reviewRoutes = require("./routes/reviewRoutes");
@@ -181,6 +183,7 @@ app.use("/api/products", productRoutes);
 app.use("/products", productRoutes);
 app.use("/api/banners", bannerRoutes);
 app.use("/banners", bannerRoutes);
+app.use("/api/notices", noticeRoutes);
 app.use("/api/instagram-reels", reelRoutes);
 app.use("/instagram-reels", reelRoutes);
 app.use("/api/reviews", reviewRoutes);
@@ -208,6 +211,12 @@ app.use(
   authMiddleware,
   adminMiddleware,
   adminBannerRoutes,
+);
+app.use(
+  "/api/admin/notices",
+  authMiddleware,
+  adminMiddleware,
+  adminNoticeRoutes,
 );
 app.use("/api/admin/categories", authMiddleware, adminMiddleware, adminCategoryRoutes);
 app.use(
