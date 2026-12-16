@@ -9,7 +9,7 @@ const {
 function classifyError(error) {
   if (error instanceof ZodError) return "VALIDATION_ERROR";
   if (error instanceof AppError) return "APPLICATION_ERROR";
-  if (["23505", "23503"].includes(error?.code)) return "CONSTRAINT_ERROR";
+  if (["23505", "23503", "23001"].includes(error?.code)) return "CONSTRAINT_ERROR";
   if (
     ["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET",
       "57P01", "57P02", "57P03", "08000", "08006",
@@ -76,7 +76,8 @@ function errorHandler(error, request, response, _next) {
     failure(response, "A record with the provided unique value already exists.", 409);
     return;
   }
-  if (error.code === "23503") {
+  // PostgreSQL 18 reports ON DELETE RESTRICT violations as 23001, not 23503.
+  if (error.code === "23503" || error.code === "23001") {
     failure(response, "The requested record is in use or does not exist.", 409);
     return;
   }

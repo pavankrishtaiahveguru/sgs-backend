@@ -1365,13 +1365,32 @@ async function updateVariant(productId, variantId, fields) {
 }
 
 async function deleteVariant(productId, variantId) {
-  const { rows } = await pool.query(
-    `DELETE FROM product_variants
-     WHERE product_id = $1 AND id = $2
-     RETURNING id`,
-    [productId, variantId],
-  );
-  return rows[0] || null;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const variant = await client.query(
+      "SELECT id FROM product_variants WHERE product_id = $1 AND id = $2 FOR UPDATE",
+      [productId, variantId],
+    );
+    if (!variant.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    // inventory references the variant with ON DELETE RESTRICT, so it goes first.
+    // Inventory transactions keep their snapshots; their variant_id becomes NULL.
+    await client.query("DELETE FROM inventory WHERE variant_id = $1", [variantId]);
+    const { rows } = await client.query(
+      "DELETE FROM product_variants WHERE id = $1 RETURNING id",
+      [variantId],
+    );
+    await client.query("COMMIT");
+    return rows[0] || null;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 module.exports = {

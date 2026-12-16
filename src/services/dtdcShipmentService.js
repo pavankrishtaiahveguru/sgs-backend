@@ -629,137 +629,38 @@ async function refreshTracking(orderId, input = {}) {
     });
   }
   const normalized = normalizeTrackingResponse(response.data);
-  let imported = 0;
   const trackedAwb =
     mode === "cnno"
       ? trackingIdentifier
       : String(normalized.trackHeader?.strShipmentNo || shipment.awb || "").trim();
-  for (const detail of normalized.trackDetails) {
-    const event = mapTrackingEvent(detail, normalized.trackHeader);
-    if (!event) continue;
-    const result = await pool.query(
-      `INSERT INTO shipment_tracking_events (
-         order_id, shipment_id, awb, external_event_id, event_fingerprint,
-         delhivery_status_type, delhivery_status, delhivery_event_code,
-         provider_status_code, provider_action, normalized_status, location,
-         event_timestamp, is_exception, customer_message,
-         expected_delivery_date, raw_payload
-       )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-       ON CONFLICT (event_fingerprint) DO NOTHING
-       RETURNING id`,
-      [
-        orderId,
-        shipment.id,
-        trackedAwb,
-        event.code || null,
-        event.fingerprint,
-        null,
-        event.action,
-        event.code,
-        event.code,
-        event.action,
-        event.normalizedStatus,
-        event.location,
-        event.timestamp,
-        event.isException,
-        event.customerMessage,
-        null,
-        JSON.stringify(event.rawPayload),
-      ],
-    );
-    if (!result.rows[0]) continue;
-    imported += 1;
-    if (event.normalizedStatus) {
-      const rank = {
-        SHIPPED: 3,
-        OUT_FOR_DELIVERY: 4,
-        DELIVERED: 5,
-      };
-      const current = await pool.query(
-        `SELECT shipping_status, payment_status
-         FROM orders WHERE id = $1`,
-        [orderId],
-      );
-      const orderState = current.rows[0];
-      const currentRank = {
-        PENDING: -1,
-        ORDER_PLACED: 0,
-        CONFIRMED: 1,
-        PROCESSING: 2,
-        SHIPPED: 3,
-        OUT_FOR_DELIVERY: 4,
-        DELIVERED: 5,
-      }[orderState?.shipping_status] ?? -1;
-      if (
-        orderState &&
-        rank[event.normalizedStatus] > currentRank &&
-        ["PAID", "PARTIALLY_REFUNDED"].includes(orderState.payment_status) &&
-        !["CANCELLED", "RETURNED"].includes(orderState.shipping_status)
-      ) {
-      await pool.query(
-        `UPDATE orders
-         SET shipping_status = $2, updated_at = NOW()
-         WHERE id = $1
-           AND shipping_status <> 'CANCELLED'
-           AND shipping_status <> 'RETURNED'`,
-        [orderId, event.normalizedStatus],
-      );
-      await pool.query(
-        `INSERT INTO order_status_history (
-           order_id, status, source, description, event_timestamp,
-           source_key, metadata
-         )
-         VALUES ($1, $2, 'DTDC', $3, $4, $5, $6)
-         ON CONFLICT DO NOTHING`,
-        [
-          orderId,
-          event.normalizedStatus,
-          event.customerMessage,
-          event.timestamp,
-          `dtdc:${event.fingerprint}`,
-          JSON.stringify({ status_code: event.code, action: event.action }),
-        ],
-      );
-      }
-    }
-  }
-  await pool.query(
-    `UPDATE order_shipments
-     SET latest_status_type = $2,
-         latest_status = $3,
-         latest_location = $4,
-         latest_event_timestamp = $5,
-         latest_exception_message = $6,
-         response_metadata = jsonb_set(
-           COALESCE(response_metadata, '{}'::JSONB),
-           '{tracking}',
-           $7::JSONB,
-           true
-         ),
-         last_synced_at = NOW(),
-         updated_at = NOW()
-     WHERE id = $1`,
-    [
-      shipment.id,
-      normalized.statusFlag || null,
-      normalized.trackHeader?.strStatus || normalized.status || null,
-      normalized.trackHeader?.strDestination || null,
-      normalized.trackHeader?.strStatusTransOn
+  const { eventsImported } = await orderTrackingRepository.applyDtdcTracking({
+    orderId,
+    shipmentId: shipment.id,
+    awb: trackedAwb,
+    events: normalized.trackDetails
+      .map((detail) => mapTrackingEvent(detail, normalized.trackHeader))
+      .filter(Boolean),
+    summary: {
+      statusType: normalized.statusFlag || null,
+      status: normalized.trackHeader?.strStatus || normalized.status || null,
+      location: normalized.trackHeader?.strDestination || null,
+      eventTimestamp: normalized.trackHeader?.strStatusTransOn
         ? new Date(normalized.trackHeader.strStatusTransOn)
         : null,
-      normalized.errorDetails ? JSON.stringify(normalized.errorDetails) : null,
-      JSON.stringify({
+      exceptionMessage: normalized.errorDetails
+        ? JSON.stringify(normalized.errorDetails)
+        : null,
+      tracking: {
         trkType: mode,
         strcnno: trackingIdentifier,
         trackHeader: normalized.trackHeader,
-      }),
-    ],
-  );
+      },
+    },
+  });
   return {
     status: normalized.status,
     trackHeader: normalized.trackHeader,
-    eventsImported: imported,
+    eventsImported,
     trackingMode: mode,
     trackingIdentifier,
     awb: trackedAwb,

@@ -573,6 +573,173 @@ async function applyTrackingEvent(event) {
   }
 }
 
+// Stores a DTDC tracking refresh atomically: events, order status, status
+// history and shipment summary all commit together or not at all.
+async function applyDtdcTracking({ orderId, shipmentId, awb, events, summary }) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: lockedRows } = await client.query(
+      `SELECT o.shipping_status, o.payment_status
+       FROM order_shipments s
+       JOIN orders o ON o.id = s.order_id
+       WHERE s.id = $1 AND o.id = $2 AND s.provider = 'DTDC'
+       FOR UPDATE OF s, o`,
+      [shipmentId, orderId],
+    );
+    const order = lockedRows[0];
+    if (!order) {
+      throw new AppError("This order does not have a DTDC shipment.", 409);
+    }
+
+    let orderStatus = order.shipping_status;
+    const paymentAllowsProgress = ["PAID", "PARTIALLY_REFUNDED"].includes(
+      order.payment_status,
+    );
+    const orderIsOpen = () => !["CANCELLED", "RETURNED"].includes(orderStatus);
+    const advances = (status) =>
+      (statusRank[status] ?? -1) > (statusRank[orderStatus] ?? -1);
+
+    const advanceOrder = async (status) => {
+      await client.query(
+        "UPDATE orders SET shipping_status = $2, updated_at = NOW() WHERE id = $1",
+        [orderId, status],
+      );
+      orderStatus = status;
+    };
+    const addHistory = (event) =>
+      client.query(
+        `INSERT INTO order_status_history (
+           order_id, status, source, description, event_timestamp,
+           source_key, metadata
+         )
+         VALUES ($1, $2, 'DTDC', $3, $4, $5, $6)`,
+        [
+          orderId,
+          event.normalizedStatus,
+          event.customerMessage,
+          event.timestamp,
+          `dtdc:${event.fingerprint}`,
+          JSON.stringify({ status_code: event.code, action: event.action }),
+        ],
+      );
+
+    let imported = 0;
+    for (const event of events) {
+      const { rows } = await client.query(
+        `INSERT INTO shipment_tracking_events (
+           order_id, shipment_id, awb, external_event_id, event_fingerprint,
+           delhivery_status_type, delhivery_status, delhivery_event_code,
+           provider_status_code, provider_action, normalized_status, location,
+           event_timestamp, is_exception, customer_message,
+           expected_delivery_date, raw_payload
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         ON CONFLICT (event_fingerprint) DO NOTHING
+         RETURNING id`,
+        [
+          orderId,
+          shipmentId,
+          awb,
+          event.code || null,
+          event.fingerprint,
+          null,
+          event.action,
+          event.code,
+          event.code,
+          event.action,
+          event.normalizedStatus,
+          event.location,
+          event.timestamp,
+          event.isException,
+          event.customerMessage,
+          null,
+          JSON.stringify(event.rawPayload),
+        ],
+      );
+      if (!rows[0]) continue;
+      imported += 1;
+      if (
+        event.normalizedStatus &&
+        paymentAllowsProgress &&
+        orderIsOpen() &&
+        advances(event.normalizedStatus)
+      ) {
+        await advanceOrder(event.normalizedStatus);
+        await addHistory(event);
+      }
+    }
+
+    // Recovery: a stored DTDC event whose status never reached the history (a
+    // refresh that failed part-way) is applied now, even though it is a duplicate.
+    if (paymentAllowsProgress && orderIsOpen()) {
+      const { rows: missing } = await client.query(
+        `SELECT DISTINCT ON (e.normalized_status)
+                e.normalized_status AS "normalizedStatus",
+                e.customer_message AS "customerMessage",
+                e.event_timestamp AS "timestamp",
+                e.event_fingerprint AS fingerprint,
+                e.provider_status_code AS code,
+                e.provider_action AS action
+         FROM shipment_tracking_events e
+         WHERE e.shipment_id = $1 AND e.order_id = $2
+           AND e.provider_action IS NOT NULL
+           AND e.normalized_status IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM order_status_history h
+             WHERE h.order_id = e.order_id AND h.status = e.normalized_status
+           )
+         ORDER BY e.normalized_status, e.event_timestamp`,
+        [shipmentId, orderId],
+      );
+      missing.sort(
+        (a, b) => statusRank[a.normalizedStatus] - statusRank[b.normalizedStatus],
+      );
+      for (const event of missing) {
+        if (advances(event.normalizedStatus)) {
+          await advanceOrder(event.normalizedStatus);
+        }
+        await addHistory(event);
+      }
+    }
+
+    await client.query(
+      `UPDATE order_shipments
+       SET latest_status_type = $2,
+           latest_status = $3,
+           latest_location = $4,
+           latest_event_timestamp = $5,
+           latest_exception_message = $6,
+           response_metadata = jsonb_set(
+             COALESCE(response_metadata, '{}'::JSONB),
+             '{tracking}',
+             $7::JSONB,
+             true
+           ),
+           last_synced_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        shipmentId,
+        summary.statusType,
+        summary.status,
+        summary.location,
+        summary.eventTimestamp,
+        summary.exceptionMessage,
+        JSON.stringify(summary.tracking),
+      ],
+    );
+
+    await client.query("COMMIT");
+    return { eventsImported: imported };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function getCurrentOrderStatus(orderId) {
   const { rows } = await pool.query(
     "SELECT shipping_status, payment_status FROM orders WHERE id = $1",
@@ -596,5 +763,6 @@ module.exports = {
   getUnmatchedEventsByAwb,
   markUnmatchedEventReconciled,
   applyTrackingEvent,
+  applyDtdcTracking,
   getCurrentOrderStatus,
 };
