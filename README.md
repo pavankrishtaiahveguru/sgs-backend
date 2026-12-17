@@ -416,7 +416,7 @@ describes as approximate. `DELHIVERY_ORIGIN_PINCODE` must be the registered
 pickup warehouse pincode. Every cart product needs a weight; variants use the
 parent product's weight and no packaging weight is added. Successful rates are
 cached per server instance for `DELHIVERY_RATE_CACHE_TTL_SECONDS` (default 120,
-maximum 300). In production, a partial Delhivery configuration stops startup.
+maximum 300). Delhivery is optional. In production, a partial or invalid configuration never stops startup: it disables Delhivery rates, serviceability, shipments, labels and pickups until all six required settings are valid. `/health` reports this as `delhivery.status`, and the startup log names the missing variables. Scan Push authentication needs only its own token.
 
 A shipment is saved as created only when Delhivery reports success with a valid
 waybill; refusals are retryable and anything unclear must be reconciled. Pickup

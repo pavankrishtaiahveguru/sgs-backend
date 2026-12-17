@@ -396,6 +396,38 @@ function registerTests() {
     );
   });
 
+  test("a failed upload leaves the saved product and its images untouched", async () => {
+    const product = await createProduct([variantInput("A", 3), variantInput("B", 4)]);
+    const [a, b] = [byValue(product, "A"), byValue(product, "B")];
+    await uploadImage(product, a.id);
+    const url = `/api/admin/products/${product.id}`;
+    const before = (await api("GET", url)).body.data.product;
+
+    for (const variantId of [a.id, b.id]) {
+      const response = await uploadImage(
+        product,
+        variantId,
+        imageForm(Buffer.from("not an image"), "a.png", "image/png"),
+      );
+      assert.equal(response.status, 400);
+      assert.equal(response.body.message, "Image content does not match its file type.");
+    }
+    assert.deepEqual((await api("GET", url)).body.data.product, before);
+    assert.ok(fileExists(byValue(before, "A").image_url));
+
+    const shopper = jwt.sign({ sub: randomUUID(), type: "customer" }, env.jwtSecret);
+    for (const method of ["POST", "DELETE"]) {
+      const response = await fetch(`${baseUrl}${url}/variants/${a.id}/image`, {
+        method,
+        headers: { authorization: `Bearer ${shopper}` },
+      });
+      assert.equal(response.status, 403);
+      const malformed = await api(method, `${url}/variants/not-a-uuid/image`);
+      assert.equal(malformed.status, 400);
+    }
+    assert.equal(await imageOf(a.id), byValue(before, "A").image_url);
+  });
+
   test("reordering and editing keep each image with its variant", async () => {
     let product = await createProduct([variantInput("A", 4), variantInput("B", 4)]);
     for (const variant of product.variants) await uploadImage(product, variant.id);

@@ -118,8 +118,9 @@ const env = {
   adminPassword: process.env.ADMIN_PASSWORD,
 };
 
-// Separate from validateEnvironment so the Vercel entry point can apply these
-// checks without requiring every other setting. Messages never include values.
+// Delhivery is optional. These checks never run at startup: they run when a
+// Delhivery feature is used, so bad settings disable Delhivery and nothing else.
+// Messages never include values.
 function validateDelhiveryEnvironment() {
   if (
     !Number.isInteger(env.delhiveryRateCacheTtlSeconds) ||
@@ -184,6 +185,32 @@ function validateDelhiveryEnvironment() {
       throw new Error("DELHIVERY_ORIGIN_PINCODE must be a six-digit pincode.");
     }
   }
+}
+
+const DELHIVERY_REQUIRED_SETTINGS = {
+  DELHIVERY_ENVIRONMENT: "delhiveryEnvironment",
+  DELHIVERY_API_BASE_URL: "delhiveryApiBaseUrl",
+  DELHIVERY_API_TOKEN: "delhiveryApiToken",
+  DELHIVERY_PICKUP_LOCATION: "delhiveryPickupLocation",
+  DELHIVERY_ORIGIN_PINCODE: "delhiveryOriginPincode",
+  DELHIVERY_WEBHOOK_TOKEN: "delhiveryWebhookToken",
+};
+
+// Safe to publish or log: variable names and rule descriptions, never values.
+function getDelhiveryStatus() {
+  const missing = Object.keys(DELHIVERY_REQUIRED_SETTINGS)
+    .filter((name) => !env[DELHIVERY_REQUIRED_SETTINGS[name]]);
+  let reason = null;
+  try {
+    validateDelhiveryEnvironment();
+  } catch (error) {
+    reason = error.message;
+  }
+  const noneSet = missing.length === Object.keys(DELHIVERY_REQUIRED_SETTINGS).length;
+  let status = "configured";
+  if (missing.length) status = noneSet ? "not_configured" : "incomplete";
+  else if (reason) status = "invalid";
+  return { status, missing, reason };
 }
 
 function validateEnvironment({ requireDatabase = true } = {}) {
@@ -269,7 +296,6 @@ function validateEnvironment({ requireDatabase = true } = {}) {
       "RAPIDO_LOCAL_SERVICEABLE_PINCODES must contain only six-digit pincodes separated by commas.",
     );
   }
-  validateDelhiveryEnvironment();
   if (env.nodeEnv === "production") {
     if (!process.env.VERCEL) {
       const uploadDirSetting = process.env.UPLOAD_DIR?.trim();
@@ -306,4 +332,9 @@ function validateEnvironment({ requireDatabase = true } = {}) {
   return env;
 }
 
-module.exports = { env, validateEnvironment, validateDelhiveryEnvironment };
+module.exports = {
+  env,
+  validateEnvironment,
+  validateDelhiveryEnvironment,
+  getDelhiveryStatus,
+};

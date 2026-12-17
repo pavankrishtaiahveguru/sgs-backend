@@ -4,7 +4,7 @@ const cookieParser = require("cookie-parser");
 const cors = require("cors");
 const helmet = require("helmet");
 const morgan = require("morgan");
-const { env } = require("./config/env");
+const { env, getDelhiveryStatus } = require("./config/env");
 const pool = require("./config/database");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
@@ -38,6 +38,14 @@ const adminCouponRoutes = require("./routes/adminCouponRoutes");
 const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
 
 const app = express();
+
+const delhiveryStartupStatus = getDelhiveryStatus();
+if (["incomplete", "invalid"].includes(delhiveryStartupStatus.status)) {
+  console.warn(JSON.stringify({
+    event: "delhivery_configuration_warning",
+    ...delhiveryStartupStatus,
+  }));
+}
 
 app.disable("x-powered-by");
 app.use(helmet());
@@ -112,9 +120,10 @@ app.use("/uploads", (request, response, next) => {
   uploadedImages(request, response, next);
 });
 
-// Health never depends on PostgreSQL. The function is considered healthy if it
-// can respond; database state is reported separately. Pass ?check=db to run a
-// bounded connectivity probe. No credentials or error details are returned.
+// Health never depends on PostgreSQL or Delhivery. The function is considered
+// healthy if it can respond; database and Delhivery state are reported
+// separately. Pass ?check=db to run a bounded connectivity probe. No
+// credentials, setting names or error details are returned.
 async function healthHandler(request, response) {
   const databaseConfigured = Boolean(env.databaseUrl);
   const database = {
@@ -146,6 +155,7 @@ async function healthHandler(request, response) {
     environment: env.nodeEnv || "unset",
     timestamp: new Date().toISOString(),
     database,
+    delhivery: { status: getDelhiveryStatus().status },
   });
 }
 app.get("/api/health", healthHandler);

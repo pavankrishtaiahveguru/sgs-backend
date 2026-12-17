@@ -88,23 +88,53 @@ const completeDelhivery = {
   DELHIVERY_WEBHOOK_TOKEN: "w".repeat(32),
 };
 
-test("serverless handler starts with a complete production Delhivery configuration", async () => {
-  const { status } = await healthWith({ NODE_ENV: "production", ...completeDelhivery });
+test("serverless handler starts with no Delhivery settings and reports it", async () => {
+  const { status, body } = await healthWith({ NODE_ENV: "production" });
   assert.equal(status, 200);
+  assert.equal(body.status, "ok");
+  assert.deepEqual(body.delhivery, { status: "not_configured" });
 });
 
-test("serverless handler refuses a partial production Delhivery configuration", async () => {
-  const { status, body } = await healthWith({
-    NODE_ENV: "production", ...completeDelhivery, DELHIVERY_ORIGIN_PINCODE: "",
-  });
-  assert.equal(status, 503);
-  assert.equal(body.status, "startup_failed");
-  assert.equal(JSON.stringify(body).includes("unit-test-token-value"), false);
+test("serverless handler starts with a complete Delhivery configuration", async () => {
+  const { status, body } = await healthWith({ NODE_ENV: "production", ...completeDelhivery });
+  assert.equal(status, 200);
+  assert.deepEqual(body.delhivery, { status: "configured" });
 });
 
-test("serverless handler tolerates a partial Delhivery configuration outside production", async () => {
-  const { status } = await healthWith({
-    NODE_ENV: "development", ...completeDelhivery, DELHIVERY_ORIGIN_PINCODE: "",
+for (const [name, override, expected] of [
+  ["a missing origin pincode", { DELHIVERY_ORIGIN_PINCODE: "" }, "incomplete"],
+  ["only an API token", {
+    ...noDelhivery, DELHIVERY_API_TOKEN: "unit-test-token-value",
+  }, "incomplete"],
+  ["a short webhook token", { DELHIVERY_WEBHOOK_TOKEN: "short" }, "invalid"],
+  ["a wrong API host", { DELHIVERY_API_BASE_URL: "https://example.invalid" }, "invalid"],
+  ["an out-of-range cache TTL", { DELHIVERY_RATE_CACHE_TTL_SECONDS: "999" }, "invalid"],
+]) {
+  test(`serverless handler stays healthy with ${name}`, async () => {
+    const { status, body } = await healthWith({
+      NODE_ENV: "production", ...completeDelhivery, ...override,
+    });
+    assert.equal(status, 200);
+    assert.equal(body.status, "ok");
+    assert.deepEqual(body.delhivery, { status: expected });
+    assert.equal(JSON.stringify(body).includes("unit-test-token-value"), false);
   });
-  assert.equal(status, 200);
+}
+
+test("public routes and local startup validation ignore incomplete Delhivery settings", async () => {
+  const { handler, restore } = load({
+    VERCEL: "1", NODE_ENV: "development", DATABASE_URL: "postgres://x:x@127.0.0.1:1/none",
+    FRONTEND_URL: "http://localhost:3000", JWT_SECRET: "j".repeat(32), JWT_EXPIRES_IN: "1h",
+    ...noDelhivery, DELHIVERY_API_TOKEN: "unit-test-token-value",
+    DELHIVERY_RATE_CACHE_TTL_SECONDS: "999",
+  });
+  try {
+    assert.doesNotThrow(() => require("../src/config/env").validateEnvironment());
+    // Reaches the database layer, rather than the startup failure response.
+    const { status, body } = await get(handler, "/api/categories");
+    assert.notEqual(body.status, "startup_failed");
+    assert.notEqual(status, 404);
+  } finally {
+    restore();
+  }
 });

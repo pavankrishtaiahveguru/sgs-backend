@@ -1,6 +1,9 @@
 const { randomUUID } = require("node:crypto");
 const AppError = require("../utils/appError");
-const { env } = require("../config/env");
+const {
+  env,
+  validateDelhiveryEnvironment,
+} = require("../config/env");
 const { recordOperation } = require("./delhiveryDiagnosticsService");
 const { sanitizeErrorText } = require("../utils/delhiveryDiagnosticsSanitizer");
 
@@ -261,7 +264,14 @@ function createDelhiveryClient({
   };
 }
 
+// Every outbound Delhivery call gets its client here, before anything is
+// reserved or sent, so invalid settings can never reach the carrier.
 function getDefaultDelhiveryClient() {
+  try {
+    validateDelhiveryEnvironment();
+  } catch {
+    throw new AppError("Delhivery is not configured on the server.", 503);
+  }
   const expectedHost =
     env.delhiveryEnvironment === "staging"
       ? "staging-express.delhivery.com"

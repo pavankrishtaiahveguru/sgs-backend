@@ -1685,3 +1685,41 @@ test("order creation stops if the weight changes after the rate was fetched", as
   assert.equal(state.order, null);
   assert.equal(state.providerOrderCount, 0);
 });
+
+test("incomplete Delhivery settings leave checkout and the other carriers unchanged", async () => {
+  state.baseProduct.weight = 250;
+  state.baseProduct.weight_unit = "g";
+  const others = (quote) =>
+    quote.deliveryOptions.filter((option) => option.carrier !== "DELHIVERY");
+  const delhivery = (quote) =>
+    quote.deliveryOptions.find((option) => option.carrier === "DELHIVERY");
+
+  const baseline = await orderService.buildQuote("customer-1", checkoutInput);
+  const previousNodeEnv = env.nodeEnv;
+  Object.assign(env, {
+    nodeEnv: "production",
+    delhiveryEnvironment: "production",
+    delhiveryApiBaseUrl: "https://track.delhivery.com",
+    delhiveryApiToken: "unit-test-delhivery-token",
+  });
+  try {
+    const quote = await orderService.buildQuote("customer-1", checkoutInput);
+    assert.deepEqual(others(quote), others(baseline));
+    assert.equal(quote.total, baseline.total);
+    assert.equal(delhivery(quote).available, false);
+    assert.ok(others(quote).some((option) => option.carrier === "RAPIDO" && option.available));
+    assert.ok(others(quote).some((option) => option.carrier === "DTDC"));
+
+    await assert.rejects(
+      orderService.buildQuote(
+        "customer-1",
+        { ...checkoutInput, delivery_service: "DELHIVERY_SURFACE" },
+        undefined,
+        { requireDeliveryService: true },
+      ),
+      { statusCode: 409 },
+    );
+  } finally {
+    env.nodeEnv = previousNodeEnv;
+  }
+});

@@ -6,7 +6,6 @@
 let handler;
 
 try {
-  require("../src/config/env").validateDelhiveryEnvironment();
   handler = require("../src/app");
 } catch (error) {
   console.error("SGS API failed to load.", error && error.stack ? error.stack : error);
