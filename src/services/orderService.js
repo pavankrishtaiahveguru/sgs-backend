@@ -10,6 +10,7 @@ const {
   normalizeWeightToGrams,
   quoteDtdcServices,
 } = require("./dtdcAdapter");
+const { quoteDelhivery } = require("./delhiveryQuoteService");
 
 const DELIVERY_SERVICE_CODES = Object.freeze([
   "DELHIVERY_SURFACE",
@@ -206,11 +207,44 @@ async function resolveAddress(userId, input, client) {
   };
 }
 
+// Looks up the Delhivery rate before order creation opens its transaction, so
+// no carrier request runs while locks are held. Failures are left for
+// buildQuote to report inside the transaction.
+async function prepareDelhiveryQuote(userId, input) {
+  try {
+    const address = await resolveAddress(userId, input, pool);
+    let totalWeightGrams = 0;
+    for (const cartItem of input.items.slice(0, 100)) {
+      const product = await orderRepository.getProductForCheckout(
+        cartItem.slug,
+        cartItem.variant || null,
+        pool,
+        cartItem.variant_id || null,
+        null,
+      );
+      const weightGrams = normalizeWeightToGrams(
+        product?.weight,
+        product?.weight_unit,
+        cartItem.quantity,
+      );
+      if (weightGrams === null) return null;
+      totalWeightGrams += weightGrams;
+    }
+    const result = await quoteDelhivery({
+      destinationPincode: address.postal_code,
+      totalWeightGrams,
+    });
+    return { destinationPincode: address.postal_code, totalWeightGrams, result };
+  } catch {
+    return null;
+  }
+}
+
 async function buildQuote(
   userId,
   input,
   client = pool,
-  { requireDeliveryService = false } = {},
+  { requireDeliveryService = false, preparedDelhiveryQuote } = {},
 ) {
   if (!input || !Array.isArray(input.items) || input.items.length === 0) {
     throw new AppError("Your cart is empty.", 400);
@@ -264,6 +298,7 @@ async function buildQuote(
   const resolvedItems = [];
   const stockErrors = [];
   const rapidoMissingPrices = [];
+  const missingWeightProducts = [];
   let rapidoShippingPaise = 0;
   for (const cartItem of input.items) {
     if (!cartItem.slug) throw new AppError("Invalid cart product.", 400);
@@ -402,6 +437,12 @@ async function buildQuote(
       }
       rapidoShippingPaise += rapidoLinePricePaise;
     }
+    const shipmentWeightGrams = normalizeWeightToGrams(
+      product.weight,
+      product.weight_unit,
+      cartItem.quantity,
+    );
+    if (shipmentWeightGrams === null) missingWeightProducts.push(product.name);
     resolvedItems.push({
       productId: product.id,
       variantId: product.variant_id || null,
@@ -415,11 +456,7 @@ async function buildQuote(
       lineTotal: paiseToRupees(unitPricePaise * cartItem.quantity),
       unitPricePaise,
       lineTotalPaise: unitPricePaise * cartItem.quantity,
-      shipmentWeightGrams: normalizeWeightToGrams(
-        product.weight,
-        product.weight_unit,
-        cartItem.quantity,
-      ),
+      shipmentWeightGrams,
     });
   }
   if (stockErrors.length > 0) {
@@ -546,6 +583,27 @@ async function buildQuote(
     rapidoService.available = true;
     rapidoService.amount = paiseToRupees(rapidoShippingPaise);
   }
+  let delhiveryQuote;
+  if (preparedDelhiveryQuote === undefined) {
+    delhiveryQuote = await quoteDelhivery({
+      destinationPincode: address.postal_code,
+      totalWeightGrams,
+      missingWeightProducts,
+    });
+  } else if (
+    preparedDelhiveryQuote?.destinationPincode === address.postal_code &&
+    preparedDelhiveryQuote.totalWeightGrams === totalWeightGrams
+  ) {
+    delhiveryQuote = preparedDelhiveryQuote.result;
+  } else {
+    delhiveryQuote = {
+      available: false,
+      amount: null,
+      reason: missingWeightProducts.length
+        ? `Product weight is missing for: ${missingWeightProducts.join(", ")}.`
+        : "Delhivery pricing could not be confirmed. Please retry.",
+    };
+  }
   const deliveryOptions = [
     {
       service: "DELHIVERY_SURFACE",
@@ -553,11 +611,8 @@ async function buildQuote(
       carrier_name: "Delhivery One",
       service_name: "Surface",
       delivery_method: "CARRIER",
-      available: false,
-      amount: null,
       currency: "INR",
-      reason:
-        "Delhivery live rates are unavailable until a supported rate API and valid credentials are configured.",
+      ...delhiveryQuote,
     },
     ...dtdcServices.map((service) => ({
       ...service,
@@ -668,6 +723,10 @@ async function createCheckoutOrder(actor, input) {
 
   const isGuestOrder = Boolean(actor.guestAccessTokenHash);
   const fingerprint = checkoutFingerprint(input);
+  const preparedDelhiveryQuote =
+    input.delivery_service === "DELHIVERY_SURFACE"
+      ? await prepareDelhiveryQuote(actor.userId, input)
+      : null;
   const client = await pool.connect();
   let order;
   let paymentAttempt;
@@ -739,6 +798,7 @@ async function createCheckoutOrder(actor, input) {
     if (order?.payment_status === "PENDING") {
       quote = await buildQuote(actor.userId, input, client, {
         requireDeliveryService: true,
+        preparedDelhiveryQuote,
       });
       if (!quoteMatchesPendingOrder(quote, order)) {
         throw new AppError(
@@ -811,6 +871,7 @@ async function createCheckoutOrder(actor, input) {
 
       quote = await buildQuote(actor.userId, input, client, {
         requireDeliveryService: true,
+        preparedDelhiveryQuote,
       });
       const reservationExpiresAt = new Date(
         Date.now() + env.paymentReservationTtlMinutes * 60_000,

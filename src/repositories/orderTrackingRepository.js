@@ -1,6 +1,6 @@
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
-const { assertOrderCarrier } = require("../utils/orderCarrier");
+const { assertOrderCarrier, resolveOrderCarrier } = require("../utils/orderCarrier");
 
 const statusRank = {
   PENDING: -1,
@@ -164,7 +164,7 @@ async function reserveShipmentCreation(orderId, requestFingerprint) {
     ) {
       throw new AppError(
         existingRows[0].creation_status === "UNKNOWN"
-          ? "The previous shipment request has an unknown outcome. Refresh tracking before taking further action."
+          ? "The previous shipment request has an unknown outcome. Check the Delhivery panel and reconcile it before retrying."
           : "A shipment has already been created or is being created for this order.",
         409,
       );
@@ -202,7 +202,10 @@ async function reserveShipmentCreation(orderId, requestFingerprint) {
   }
 }
 
-async function finishShipmentCreation(shipmentId, { awb, shipmentReference, trackingUrl }) {
+async function finishShipmentCreation(
+  shipmentId,
+  { awb, shipmentReference, trackingUrl, responseMetadata = {} },
+) {
   const { rows } = await pool.query(
     `UPDATE order_shipments
      SET creation_status = 'CREATED',
@@ -212,25 +215,35 @@ async function finishShipmentCreation(shipmentId, { awb, shipmentReference, trac
          shipment_created_at = NOW(),
          last_synced_at = NOW(),
          last_error = NULL,
+         response_metadata = $5,
          updated_at = NOW()
      WHERE id = $1 AND creation_status = 'IN_PROGRESS'
      RETURNING id, order_id, awb, shipment_reference, tracking_url,
                creation_status, shipment_created_at`,
-    [shipmentId, awb, shipmentReference || null, trackingUrl || null],
+    [shipmentId, awb, shipmentReference || null, trackingUrl || null, JSON.stringify(responseMetadata)],
   );
   if (!rows[0]) throw new AppError("Shipment state changed before it could be saved.", 409);
   return rows[0];
 }
 
-async function markShipmentOutcomeUnknown(shipmentId, message) {
+async function closeShipmentAttempt(shipmentId, status, message, responseMetadata = {}) {
   await pool.query(
     `UPDATE order_shipments
-     SET creation_status = 'UNKNOWN',
-         last_error = $2,
+     SET creation_status = $2,
+         last_error = $3,
+         response_metadata = $4,
          updated_at = NOW()
      WHERE id = $1 AND creation_status = 'IN_PROGRESS'`,
-    [shipmentId, message],
+    [shipmentId, status, message, JSON.stringify(responseMetadata)],
   );
+}
+
+async function markShipmentOutcomeUnknown(shipmentId, message, responseMetadata) {
+  await closeShipmentAttempt(shipmentId, "UNKNOWN", message, responseMetadata);
+}
+
+async function markShipmentFailed(shipmentId, message, responseMetadata) {
+  await closeShipmentAttempt(shipmentId, "FAILED", message, responseMetadata);
 }
 
 async function resolveUnknownShipment(orderId, adminId, { awb, reason }) {
@@ -259,9 +272,9 @@ async function resolveUnknownShipment(orderId, adminId, { awb, reason }) {
     const nextStatus = awb ? "CREATED" : "FAILED";
     await client.query(
       `UPDATE order_shipments
-       SET creation_status = $2,
+       SET creation_status = $2::VARCHAR,
            awb = $3,
-           shipment_created_at = CASE WHEN $2 = 'CREATED' THEN NOW() ELSE NULL END,
+           shipment_created_at = CASE WHEN $2::VARCHAR = 'CREATED' THEN NOW() ELSE NULL END,
            last_error = $4,
            updated_at = NOW()
        WHERE id = $1`,
@@ -306,7 +319,7 @@ async function getShipmentByOrderId(orderId, provider = null) {
   return rows[0] || null;
 }
 
-async function createPickupBatch({ pickupLocation, pickupDate, pickupTime, adminId }) {
+async function createPickupBatch({ pickupLocation, pickupDate, pickupTime, adminId, shipmentIds: requestedIds }) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -329,34 +342,55 @@ async function createPickupBatch({ pickupLocation, pickupDate, pickupTime, admin
         409,
       );
     }
-    const { rows: shipmentRows } = await client.query(
-      `SELECT s.id, s.order_id
+    const { rows: candidateRows } = await client.query(
+      `SELECT s.id, s.order_id, s.provider, o.shipping_carrier,
+              o.shipping_service, o.delivery_method
        FROM order_shipments s
        JOIN orders o ON o.id = s.order_id
-       WHERE s.creation_status = 'CREATED'
+       WHERE s.provider = 'DELHIVERY'
+         AND (o.shipping_carrier IS NULL OR o.shipping_carrier = 'DELHIVERY')
+         AND s.creation_status = 'CREATED'
+         AND s.awb IS NOT NULL
          AND s.pickup_status = 'NOT_REQUESTED'
          AND o.payment_status IN ('PAID', 'PARTIALLY_REFUNDED')
-         AND o.shipping_status NOT IN ('CANCELLED', 'RETURNED', 'DELIVERED')
+         AND o.shipping_status NOT IN
+           ('SHIPPED', 'OUT_FOR_DELIVERY', 'CANCELLED', 'RETURNED', 'DELIVERED')
        ORDER BY s.created_at, s.id
        FOR UPDATE OF s`,
     );
+    // Checked again here so another carrier's parcel can never join a batch.
+    let shipmentRows = candidateRows.filter(
+      (row) => row.provider === "DELHIVERY" && resolveOrderCarrier(row) === "DELHIVERY",
+    );
+    if (requestedIds) {
+      const eligible = new Set(shipmentRows.map((row) => row.id));
+      if (!requestedIds.every((id) => eligible.has(id))) {
+        throw new AppError(
+          "One or more selected shipments are not eligible for a Delhivery pickup.",
+          400,
+        );
+      }
+      shipmentRows = shipmentRows.filter((row) => requestedIds.includes(row.id));
+    }
     if (shipmentRows.length === 0) {
       throw new AppError("There are no eligible manifested shipments awaiting pickup.", 409);
     }
+    const shipmentIds = shipmentRows.map((shipment) => shipment.id);
     const { rows: requestRows } = await client.query(
       `INSERT INTO delhivery_pickup_requests (
-         pickup_location, pickup_date, pickup_time, expected_package_count, created_by
+         pickup_location, pickup_date, pickup_time, expected_package_count, created_by,
+         response_metadata
        )
-       VALUES ($1, $2, $3, $4, $5)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, pickup_date, pickup_time, expected_package_count, status`,
-      [pickupLocation, pickupDate, pickupTime, shipmentRows.length, adminId],
+      [pickupLocation, pickupDate, pickupTime, shipmentRows.length, adminId,
+        JSON.stringify({ shipment_ids: shipmentIds })],
     );
     const pickupRequest = requestRows[0];
-    const shipmentIds = shipmentRows.map((shipment) => shipment.id);
     await client.query(
       `UPDATE order_shipments
        SET pickup_request_id = $1, pickup_status = 'REQUESTING', updated_at = NOW()
-       WHERE id = ANY($2::UUID[])`,
+       WHERE id = ANY($2::UUID[]) AND provider = 'DELHIVERY'`,
       [pickupRequest.id, shipmentIds],
     );
     await client.query("COMMIT");
@@ -369,26 +403,120 @@ async function createPickupBatch({ pickupLocation, pickupDate, pickupTime, admin
   }
 }
 
-async function updatePickupBatch(pickupRequestId, status, providerReference = null) {
-  await pool.query(
-    `UPDATE delhivery_pickup_requests
-     SET status = $2,
-         provider_reference = COALESCE($3, provider_reference),
-         updated_at = NOW()
-     WHERE id = $1`,
-    [pickupRequestId, status, providerReference],
-  );
-  await pool.query(
+// Moves a pickup request and its shipments together. A FAILED request releases
+// its shipments; the request row keeps their ids for the audit trail.
+async function applyPickupStatus(client, pickupRequestId, status) {
+  if (status === "FAILED") {
+    await client.query(
+      `UPDATE order_shipments
+       SET pickup_request_id = NULL, pickup_status = 'NOT_REQUESTED', updated_at = NOW()
+       WHERE pickup_request_id = $1 AND pickup_status <> 'COMPLETED'`,
+      [pickupRequestId],
+    );
+    return;
+  }
+  const shipmentStatus = { CREATED: "REQUESTED", UNKNOWN: "UNKNOWN", COMPLETED: "COMPLETED" }[status];
+  await client.query(
     `UPDATE order_shipments
-     SET pickup_status = CASE
-           WHEN $2 = 'CREATED' THEN 'REQUESTED'
-           WHEN $2 = 'UNKNOWN' THEN 'UNKNOWN'
-           ELSE pickup_status
-         END,
-         updated_at = NOW()
-     WHERE pickup_request_id = $1`,
-    [pickupRequestId, status],
+     SET pickup_status = $2, updated_at = NOW()
+     WHERE pickup_request_id = $1 AND pickup_status <> 'COMPLETED'`,
+    [pickupRequestId, shipmentStatus],
   );
+}
+
+async function updatePickupBatch(
+  pickupRequestId,
+  status,
+  { providerReference = null, providerResponse = null } = {},
+) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `UPDATE delhivery_pickup_requests
+       SET status = $2,
+           provider_reference = COALESCE($3, provider_reference),
+           response_metadata = response_metadata || $4::jsonb,
+           updated_at = NOW()
+       WHERE id = $1 AND status = 'REQUESTING'
+       RETURNING id`,
+      [pickupRequestId, status, providerReference,
+        JSON.stringify({ provider_response: providerResponse })],
+    );
+    // An administrator or a carrier scan may already have moved it on.
+    if (rows[0]) await applyPickupStatus(client, pickupRequestId, status);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function listPickupRequests() {
+  const { rows } = await pool.query(
+    `SELECT id, pickup_location, pickup_date, pickup_time, expected_package_count,
+            status, provider_reference, response_metadata, created_at, updated_at, completed_at
+     FROM delhivery_pickup_requests
+     ORDER BY created_at DESC
+     LIMIT 50`,
+  );
+  return rows;
+}
+
+async function resolvePickupRequest(pickupRequestId, { outcome, adminId, reason, providerReference }) {
+  const status = { BOOKED: "CREATED", NOT_BOOKED: "FAILED", COMPLETED: "COMPLETED" }[outcome];
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT status, updated_at FROM delhivery_pickup_requests WHERE id = $1 FOR UPDATE`,
+      [pickupRequestId],
+    );
+    const pickup = rows[0];
+    if (!pickup) throw new AppError("Pickup request not found.", 404);
+    if (!["REQUESTING", "UNKNOWN", "CREATED"].includes(pickup.status)) {
+      throw new AppError("This pickup request is already closed.", 409);
+    }
+    if (
+      pickup.status === "REQUESTING" &&
+      Date.now() - new Date(pickup.updated_at).getTime() < 10 * 60 * 1000
+    ) {
+      throw new AppError("Wait ten minutes after the request before resolving its outcome.", 409);
+    }
+    if (pickup.status === status) {
+      throw new AppError("This pickup request is already recorded as booked.", 409);
+    }
+    const entry = {
+      from: pickup.status,
+      outcome,
+      admin_id: adminId,
+      reason,
+      at: new Date().toISOString(),
+    };
+    await client.query(
+      `UPDATE delhivery_pickup_requests
+       SET status = $2::VARCHAR,
+           provider_reference = COALESCE($3, provider_reference),
+           response_metadata = jsonb_set(
+             response_metadata, '{resolutions}',
+             COALESCE(response_metadata->'resolutions', '[]'::jsonb) || $4::jsonb
+           ),
+           completed_at = CASE WHEN $2::VARCHAR = 'COMPLETED' THEN NOW() ELSE completed_at END,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [pickupRequestId, status, providerReference, JSON.stringify([entry])],
+    );
+    await applyPickupStatus(client, pickupRequestId, status);
+    await client.query("COMMIT");
+    return { id: pickupRequestId, status };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function markShipmentSynced(orderId) {
@@ -754,10 +882,13 @@ module.exports = {
   reserveShipmentCreation,
   finishShipmentCreation,
   markShipmentOutcomeUnknown,
+  markShipmentFailed,
   resolveUnknownShipment,
   getShipmentByOrderId,
   createPickupBatch,
   updatePickupBatch,
+  listPickupRequests,
+  resolvePickupRequest,
   markShipmentSynced,
   insertUnmatchedEvent,
   getUnmatchedEventsByAwb,

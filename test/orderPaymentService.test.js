@@ -331,6 +331,8 @@ mockModule("../src/repositories/orderTrackingRepository", {
 });
 
 const orderService = require("../src/services/orderService");
+const { clearDelhiveryQuoteCache } = require("../src/services/delhiveryQuoteService");
+const diagnosticsRepository = require("../src/repositories/delhiveryDiagnosticsRepository");
 
 function signatureFor(orderId, paymentId) {
   return createHmac("sha256", env.razorpayKeySecret)
@@ -373,6 +375,17 @@ beforeEach(() => {
   env.razorpayWebhookSecret = "unit-test-webhook-secret";
   env.paymentReservationTtlMinutes = 20;
   env.rapidoLocalServiceablePincodes = ["123456", "503111"];
+  // Never pick up real carrier settings from a developer's .env.
+  Object.assign(env, {
+    delhiveryEnvironment: undefined,
+    delhiveryApiBaseUrl: undefined,
+    delhiveryApiToken: undefined,
+    delhiveryPickupLocation: undefined,
+    delhiveryOriginPincode: undefined,
+    delhiveryWebhookToken: undefined,
+    delhiveryRateCacheTtlSeconds: 120,
+  });
+  clearDelhiveryQuoteCache();
   Object.assign(state, {
     order: null,
     createdOrderInput: null,
@@ -1564,4 +1577,111 @@ test("percentage coupon values are validated between 0 and 100", () => {
     true,
   );
   assert.equal(createCouponSchema.safeParse({ code: "FIXED", discount_type: "fixed", discount_value: 500 }).success, true);
+});
+
+// Delhivery checkout integration, with the carrier's HTTP API mocked.
+function mockDelhivery(t, { total = 65.98 } = {}) {
+  const carrier = { total, calls: [], connectedDuringCall: false };
+  let connections = 0;
+  const connect = pool.connect;
+  t.mock.method(pool, "connect", async () => {
+    connections += 1;
+    const client = await connect();
+    return { ...client, release() { connections -= 1; client.release(); } };
+  });
+  t.mock.method(diagnosticsRepository, "createOperation", async () => null);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    carrier.calls.push(url);
+    if (connections > 0) carrier.connectedDuringCall = true;
+    const body = url.pathname.includes("pin-codes")
+      ? { delivery_codes: [{ postal_code: { pin: url.searchParams.get("filter_codes"), pre_paid: "Y", remarks: "" } }] }
+      : [{ total_amount: carrier.total }];
+    return new Response(JSON.stringify(body), { status: 200 });
+  });
+  Object.assign(env, {
+    delhiveryEnvironment: "production",
+    delhiveryApiBaseUrl: "https://track.delhivery.com",
+    delhiveryApiToken: "unit-test-token-value",
+    delhiveryPickupLocation: "Test Warehouse",
+    delhiveryOriginPincode: "400001",
+  });
+  Object.assign(state.baseProduct, { weight: "250", weight_unit: "g" });
+  return carrier;
+}
+
+const delhiveryInput = () => ({ ...checkoutInput, delivery_service: "DELHIVERY_SURFACE" });
+
+test("checkout quote prices Delhivery from stored weights and ignores client values", async (t) => {
+  const carrier = mockDelhivery(t);
+  const quote = await orderService.buildQuote("customer-1", {
+    ...delhiveryInput(),
+    items: [{ slug: "test-product", quantity: 1, weight: 1, price: 1 }],
+    shipping: "0.01",
+    weight: 1,
+  });
+
+  assert.equal(quote.shipping, "65.98");
+  assert.equal(quote.shippingCarrier, "DELHIVERY");
+  assert.equal(quote.shipmentWeightGrams, 250);
+  assert.equal(Math.round(Number(quote.total) * 100), quote.subtotalPaise + 6598);
+  const rateUrl = carrier.calls.find((url) => url.pathname.includes("invoice"));
+  assert.equal(rateUrl.searchParams.get("cgm"), "250");
+});
+
+test("checkout quote names products without a weight and keeps Rapido available", async (t) => {
+  const carrier = mockDelhivery(t);
+  state.baseProduct.weight = null;
+  const quote = await orderService.buildQuote("customer-1", { ...checkoutInput, delivery_service: undefined });
+
+  assert.match(quote.deliveryOptions[0].reason, /^Product weight is missing for: /);
+  assert.equal(quote.deliveryOptions[3].available, true);
+  assert.equal(carrier.calls.length, 0);
+});
+
+test("Delhivery order creation makes no carrier call inside a transaction", async (t) => {
+  const carrier = mockDelhivery(t);
+  const result = await orderService.createCustomerOrder("customer-1", delhiveryInput());
+
+  assert.equal(carrier.calls.length, 2);
+  assert.equal(carrier.connectedDuringCall, false);
+  assert.equal(state.createdOrderInput.shippingService, "DELHIVERY_SURFACE");
+  assert.equal(state.createdOrderInput.shipping, "65.98");
+  assert.equal(state.createdOrderInput.packageWeightGrams, 250);
+  assert.equal(result.razorpay.amount, state.razorpayOrderRequest.amount);
+});
+
+test("orders for other carriers never call Delhivery", async (t) => {
+  const carrier = mockDelhivery(t);
+  await orderService.createCustomerOrder("customer-1", checkoutInput);
+  assert.equal(carrier.calls.length, 0);
+});
+
+test("a pending order is not payable after its Delhivery rate changes", async (t) => {
+  const carrier = mockDelhivery(t);
+  const first = await orderService.createGuestOrder({ ...guestCheckoutInput, delivery_service: "DELHIVERY_SURFACE" });
+  const retry = () => orderService.createGuestOrder({ ...guestCheckoutInput, delivery_service: "DELHIVERY_SURFACE" });
+
+  carrier.total = 90;
+  assert.equal((await retry()).razorpay.orderId, first.razorpay.orderId); // still within the TTL
+  clearDelhiveryQuoteCache();
+  await assert.rejects(retry(), (error) => error.statusCode === 409 && /changed/.test(error.message));
+  assert.equal(state.providerOrderCount, 1);
+});
+
+test("order creation stops if the weight changes after the rate was fetched", async (t) => {
+  mockDelhivery(t);
+  const lookup = repository.getProductForCheckout;
+  let lookups = 0;
+  t.mock.method(repository, "getProductForCheckout", async (...args) => {
+    const product = await lookup(...args);
+    lookups += 1;
+    return lookups > 1 ? { ...product, weight: "900" } : product;
+  });
+
+  await assert.rejects(
+    orderService.createCustomerOrder("customer-1", delhiveryInput()),
+    (error) => error.statusCode === 409 && /could not be confirmed/.test(error.message),
+  );
+  assert.equal(state.order, null);
+  assert.equal(state.providerOrderCount, 0);
 });

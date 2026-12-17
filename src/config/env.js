@@ -50,6 +50,11 @@ const env = {
   delhiveryApiBaseUrl: process.env.DELHIVERY_API_BASE_URL,
   delhiveryApiToken: process.env.DELHIVERY_API_TOKEN,
   delhiveryPickupLocation: process.env.DELHIVERY_PICKUP_LOCATION,
+  // Pincode of the registered pickup warehouse. Deliberately has no default.
+  delhiveryOriginPincode: process.env.DELHIVERY_ORIGIN_PINCODE?.trim(),
+  delhiveryRateCacheTtlSeconds: Number(
+    process.env.DELHIVERY_RATE_CACHE_TTL_SECONDS || 120,
+  ),
   delhiveryWebhookAuthHeader:
     process.env.DELHIVERY_WEBHOOK_AUTH_HEADER || "x-delhivery-webhook-auth",
   delhiveryWebhookToken: process.env.DELHIVERY_WEBHOOK_TOKEN,
@@ -112,6 +117,74 @@ const env = {
   adminEmail: process.env.ADMIN_EMAIL,
   adminPassword: process.env.ADMIN_PASSWORD,
 };
+
+// Separate from validateEnvironment so the Vercel entry point can apply these
+// checks without requiring every other setting. Messages never include values.
+function validateDelhiveryEnvironment() {
+  if (
+    !Number.isInteger(env.delhiveryRateCacheTtlSeconds) ||
+    env.delhiveryRateCacheTtlSeconds < 0 ||
+    env.delhiveryRateCacheTtlSeconds > 300
+  ) {
+    throw new Error("DELHIVERY_RATE_CACHE_TTL_SECONDS must be an integer from 0 to 300.");
+  }
+  if (env.nodeEnv === "production") {
+    const delhiverySettings = [
+      env.delhiveryEnvironment,
+      env.delhiveryApiBaseUrl,
+      env.delhiveryApiToken,
+      env.delhiveryPickupLocation,
+      env.delhiveryOriginPincode,
+      env.delhiveryWebhookToken,
+    ];
+    if (delhiverySettings.some(Boolean) && !delhiverySettings.every(Boolean)) {
+      throw new Error(
+        "Delhivery configuration is incomplete. Set environment, base URL, API token, pickup location, origin pincode, and webhook token together.",
+      );
+    }
+    if (env.delhiveryEnvironment && !["staging", "production"].includes(env.delhiveryEnvironment)) {
+      throw new Error("DELHIVERY_ENVIRONMENT must be staging or production.");
+    }
+    if (env.delhiveryApiBaseUrl) {
+      let delhiveryUrl;
+      try {
+        delhiveryUrl = new URL(env.delhiveryApiBaseUrl);
+      } catch {
+        throw new Error("DELHIVERY_API_BASE_URL must be a valid HTTPS URL.");
+      }
+      const expectedHost =
+        env.delhiveryEnvironment === "staging"
+          ? "staging-express.delhivery.com"
+          : "track.delhivery.com";
+      if (delhiveryUrl.protocol !== "https:" || delhiveryUrl.hostname !== expectedHost) {
+        throw new Error(
+          `DELHIVERY_API_BASE_URL must use https://${expectedHost} for the selected environment.`,
+        );
+      }
+      if (
+        delhiveryUrl.pathname !== "/" ||
+        delhiveryUrl.username ||
+        delhiveryUrl.password ||
+        delhiveryUrl.search ||
+        delhiveryUrl.hash
+      ) {
+        throw new Error("DELHIVERY_API_BASE_URL must be an origin without credentials, path, query, or fragment.");
+      }
+    }
+    if (env.delhiveryWebhookToken && env.delhiveryWebhookToken.length < 32) {
+      throw new Error("DELHIVERY_WEBHOOK_TOKEN must contain at least 32 characters.");
+    }
+    if (
+      env.delhiveryWebhookAuthHeader &&
+      !/^[a-z0-9-]+$/i.test(env.delhiveryWebhookAuthHeader)
+    ) {
+      throw new Error("DELHIVERY_WEBHOOK_AUTH_HEADER must be a valid HTTP header name.");
+    }
+    if (env.delhiveryOriginPincode && !/^\d{6}$/.test(env.delhiveryOriginPincode)) {
+      throw new Error("DELHIVERY_ORIGIN_PINCODE must be a six-digit pincode.");
+    }
+  }
+}
 
 function validateEnvironment({ requireDatabase = true } = {}) {
   if (!env.nodeEnv) {
@@ -196,6 +269,7 @@ function validateEnvironment({ requireDatabase = true } = {}) {
       "RAPIDO_LOCAL_SERVICEABLE_PINCODES must contain only six-digit pincodes separated by commas.",
     );
   }
+  validateDelhiveryEnvironment();
   if (env.nodeEnv === "production") {
     if (!process.env.VERCEL) {
       const uploadDirSetting = process.env.UPLOAD_DIR?.trim();
@@ -212,56 +286,6 @@ function validateEnvironment({ requireDatabase = true } = {}) {
           "Production UPLOAD_DIR must be an absolute persistent directory outside the backend application directory.",
         );
       }
-    }
-    const delhiverySettings = [
-      env.delhiveryEnvironment,
-      env.delhiveryApiBaseUrl,
-      env.delhiveryApiToken,
-      env.delhiveryPickupLocation,
-      env.delhiveryWebhookToken,
-    ];
-    if (delhiverySettings.some(Boolean) && !delhiverySettings.every(Boolean)) {
-      throw new Error(
-        "Delhivery configuration is incomplete. Set environment, base URL, API token, pickup location, and webhook token together.",
-      );
-    }
-    if (env.delhiveryEnvironment && !["staging", "production"].includes(env.delhiveryEnvironment)) {
-      throw new Error("DELHIVERY_ENVIRONMENT must be staging or production.");
-    }
-    if (env.delhiveryApiBaseUrl) {
-      let delhiveryUrl;
-      try {
-        delhiveryUrl = new URL(env.delhiveryApiBaseUrl);
-      } catch {
-        throw new Error("DELHIVERY_API_BASE_URL must be a valid HTTPS URL.");
-      }
-      const expectedHost =
-        env.delhiveryEnvironment === "staging"
-          ? "staging-express.delhivery.com"
-          : "track.delhivery.com";
-      if (delhiveryUrl.protocol !== "https:" || delhiveryUrl.hostname !== expectedHost) {
-        throw new Error(
-          `DELHIVERY_API_BASE_URL must use https://${expectedHost} for the selected environment.`,
-        );
-      }
-      if (
-        delhiveryUrl.pathname !== "/" ||
-        delhiveryUrl.username ||
-        delhiveryUrl.password ||
-        delhiveryUrl.search ||
-        delhiveryUrl.hash
-      ) {
-        throw new Error("DELHIVERY_API_BASE_URL must be an origin without credentials, path, query, or fragment.");
-      }
-    }
-    if (env.delhiveryWebhookToken && env.delhiveryWebhookToken.length < 32) {
-      throw new Error("DELHIVERY_WEBHOOK_TOKEN must contain at least 32 characters.");
-    }
-    if (
-      env.delhiveryWebhookAuthHeader &&
-      !/^[a-z0-9-]+$/i.test(env.delhiveryWebhookAuthHeader)
-    ) {
-      throw new Error("DELHIVERY_WEBHOOK_AUTH_HEADER must be a valid HTTP header name.");
     }
     if (!env.cookieSecure) {
       throw new Error("COOKIE_SECURE must be true in production.");
@@ -282,4 +306,4 @@ function validateEnvironment({ requireDatabase = true } = {}) {
   return env;
 }
 
-module.exports = { env, validateEnvironment };
+module.exports = { env, validateEnvironment, validateDelhiveryEnvironment };

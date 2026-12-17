@@ -10,6 +10,7 @@ const ENDPOINTS = Object.freeze({
   tracking: "api/v1/packages/json/",
   label: "api/p/packing_slip",
   pickup: "fm/request/new/",
+  shippingCharges: "api/kinko/v1/invoice/charges/.json",
 });
 
 function safeCarrierMessage(value, secret = "") {
@@ -193,6 +194,7 @@ function createDelhiveryClient({
       });
       const providerError = new AppError(message, 502);
       providerError.providerCode = data?.code || data?.error_code || null;
+      providerError.providerStatus = response.status;
       throw providerError;
     }
     await writeDiagnostic({
@@ -209,6 +211,21 @@ function createDelhiveryClient({
     checkPincode(pincode, context) {
       return request("PINCODE_SERVICEABILITY", ENDPOINTS.serviceability, {
         query: { filter_codes: pincode },
+        context,
+      });
+    },
+    getShippingCharges(
+      { mode, weightGrams, originPincode, destinationPincode, status },
+      context,
+    ) {
+      return request("SHIPPING_RATE", ENDPOINTS.shippingCharges, {
+        query: {
+          md: mode,
+          cgm: weightGrams,
+          o_pin: originPincode,
+          d_pin: destinationPincode,
+          ss: status,
+        },
         context,
       });
     },

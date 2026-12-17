@@ -17,6 +17,8 @@ router.get(
 );
 router.get("/", orderController.list);
 router.post("/pickup-requests", delhiveryController.createPickupRequest);
+router.get("/pickup-requests", delhiveryController.listPickupRequests);
+router.patch("/pickup-requests/:pickupId/resolve", delhiveryController.resolvePickupRequest);
 router.get("/:id/invoice", invoiceController.downloadAdmin);
 router.get("/:id", orderController.getById);
 router.patch("/:id/status", orderController.updateStatus);

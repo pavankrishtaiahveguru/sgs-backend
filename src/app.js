@@ -32,6 +32,7 @@ const paymentRoutes = require("./routes/paymentRoutes");
 const paymentController = require("./controllers/paymentController");
 const adminOrderRoutes = require("./routes/adminOrderRoutes");
 const delhiveryController = require("./controllers/delhiveryController");
+const { createDelhiveryWebhookGuards } = require("./middlewares/delhiveryWebhookMiddleware");
 const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
 const adminCouponRoutes = require("./routes/adminCouponRoutes");
 const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
@@ -76,14 +77,17 @@ app.post(
   express.raw({ type: "application/json", limit: "1mb" }),
   paymentController.webhook,
 );
+// Registered ahead of the global body parsers: nothing is parsed or stored for a
+// caller that has not authenticated.
+app.post(
+  "/api/webhooks/delhivery/scan-push",
+  createDelhiveryWebhookGuards(),
+  delhiveryController.scanPush,
+);
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: false, limit: "1mb" }));
 app.use(cookieParser());
 app.use(morgan(env.nodeEnv === "production" ? "combined" : "dev"));
-app.post(
-  "/api/webhooks/delhivery/scan-push",
-  delhiveryController.scanPush,
-);
 
 const uploadFilePattern =
   /^\/(?:banners|categories|instagram-reels|products|subcategories)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp)$/i;

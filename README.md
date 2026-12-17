@@ -388,7 +388,7 @@ than silently mapped. Existing explicit `Pickup` and `REPL` shipment modes are
 preserved where supplied by those workflows.
 
 Configure `DELHIVERY_ENVIRONMENT`, `DELHIVERY_API_BASE_URL`,
-`DELHIVERY_API_TOKEN`, `DELHIVERY_PICKUP_LOCATION`,
+`DELHIVERY_API_TOKEN`, `DELHIVERY_PICKUP_LOCATION`, `DELHIVERY_ORIGIN_PINCODE`,
 `DELHIVERY_WEBHOOK_AUTH_HEADER`, and `DELHIVERY_WEBHOOK_TOKEN` in the backend
 `.env` after the Delhivery account and webhook settings are approved. Staging
 must use `https://staging-express.delhivery.com`; production must use
@@ -409,6 +409,22 @@ records are purged during operation writes and admin diagnostic reads. Diagnosti
 include authorization headers, and request/response payloads are masked and
 size-limited before persistence. Review and apply the migration to the intended
 database before enabling the diagnostics view.
+
+Checkout Surface rates come from Delhivery's shipping charge API
+(`/api/kinko/v1/invoice/charges/.json`) using `total_amount`, which Delhivery
+describes as approximate. `DELHIVERY_ORIGIN_PINCODE` must be the registered
+pickup warehouse pincode. Every cart product needs a weight; variants use the
+parent product's weight and no packaging weight is added. Successful rates are
+cached per server instance for `DELHIVERY_RATE_CACHE_TTL_SECONDS` (default 120,
+maximum 300). In production, a partial Delhivery configuration stops startup.
+
+A shipment is saved as created only when Delhivery reports success with a valid
+waybill; refusals are retryable and anything unclear must be reconciled. Pickup
+requests that are unclear are never resent. After checking the Delhivery panel,
+resolve them with `PATCH /api/admin/orders/pickup-requests/:id/resolve`
+(`outcome`: `BOOKED`, `NOT_BOOKED` or `COMPLETED`, plus `reason`); list them with
+`GET /api/admin/orders/pickup-requests`. Migration
+`038_delhivery_pickup_failed_status.sql` must be applied before this code runs.
 
 ### DTDC Surface and Air
 

@@ -38,9 +38,28 @@ const createPickupRequest = asyncHandler(async (request, response) => {
   const pickup = await delhiveryService.requestPickup({
     pickupDate: request.body.pickup_date,
     pickupTime: request.body.pickup_time,
+    shipmentIds: request.body.shipment_ids,
     adminId: request.admin.id,
   });
   success(response, "Delhivery pickup request submitted.", { pickup }, 201);
+});
+
+const listPickupRequests = asyncHandler(async (_request, response) => {
+  const pickups = await delhiveryService.listPickupRequests();
+  success(response, "Delhivery pickup requests fetched.", { pickups });
+});
+
+const resolvePickupRequest = asyncHandler(async (request, response) => {
+  const pickup = await delhiveryService.resolvePickupRequest(
+    request.params.pickupId,
+    request.admin.id,
+    {
+      outcome: request.body.outcome,
+      reason: request.body.reason,
+      providerReference: request.body.provider_reference,
+    },
+  );
+  success(response, "Delhivery pickup request resolved.", { pickup });
 });
 
 const refreshTracking = asyncHandler(async (request, response) => {
@@ -48,43 +67,33 @@ const refreshTracking = asyncHandler(async (request, response) => {
   success(response, "Delhivery tracking refreshed.", { tracking });
 });
 
+// Authentication runs in delhiveryWebhookMiddleware before the body is parsed.
+// Diagnostics deliberately keep no part of the request body.
 const scanPush = asyncHandler(async (request, response) => {
-  const requestId = randomUUID();
   const startedAt = Date.now();
+  const record = (entry) => recordOperation({
+    operationName: "WEBHOOK_SCAN_PUSH",
+    requestId: randomUUID(),
+    httpMethod: "INTERNAL",
+    endpointPath: "internal/webhook/scan-push",
+    durationMs: Date.now() - startedAt,
+    ...entry,
+  });
+  let result;
   try {
-    delhiveryService.authenticateWebhook(request);
-    const result = await delhiveryService.processScanPush(request.body);
-    await recordOperation({
-      operationName: "WEBHOOK_SCAN_PUSH",
-      requestId,
-      httpMethod: "INTERNAL",
-      endpointPath: "internal/webhook/scan-push",
-      requestPayload: request.body,
-      responsePayload: result,
-      httpStatus: 200,
-      success: true,
-      durationMs: Date.now() - startedAt,
-    });
-    success(response, "Delhivery scan event received.", result);
+    result = await delhiveryService.processScanPush(request.body);
   } catch (error) {
-    await recordOperation({
-      operationName: "WEBHOOK_SCAN_PUSH",
-      requestId,
-      httpMethod: "INTERNAL",
-      endpointPath: "internal/webhook/scan-push",
-      requestPayload: request.body,
+    const invalid = error.statusCode === 400;
+    await record({
       httpStatus: error.statusCode || 500,
       success: false,
-      errorCode: error.statusCode === 401
-        ? "WEBHOOK_AUTH_FAILED"
-        : error.statusCode === 400
-          ? "INVALID_WEBHOOK_PAYLOAD"
-          : error.code || "WEBHOOK_PROCESSING_FAILED",
-      errorMessage: error.message,
-      durationMs: Date.now() - startedAt,
+      errorCode: invalid ? "INVALID_WEBHOOK_PAYLOAD" : "WEBHOOK_PROCESSING_FAILED",
+      errorMessage: invalid ? "Invalid scan payload." : "Scan processing failed.",
     });
     throw error;
   }
+  await record({ httpStatus: 200, success: true });
+  success(response, "Delhivery scan event received.", result);
 });
 
 module.exports = {
@@ -93,6 +102,8 @@ module.exports = {
   resolveUnknownShipment,
   getLabel,
   createPickupRequest,
+  listPickupRequests,
+  resolvePickupRequest,
   refreshTracking,
   scanPush,
 };

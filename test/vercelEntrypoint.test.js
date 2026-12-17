@@ -3,6 +3,12 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const path = require("node:path");
 
+// Empty strings stop dotenv from filling these from a developer's .env.
+const noDelhivery = Object.fromEntries(
+  ["ENVIRONMENT", "API_BASE_URL", "API_TOKEN", "PICKUP_LOCATION", "ORIGIN_PINCODE", "WEBHOOK_TOKEN"]
+    .map((name) => [`DELHIVERY_${name}`, ""]),
+);
+
 function load(envOverrides) {
   const saved = {};
   for (const key of Object.keys(envOverrides)) {
@@ -33,6 +39,7 @@ async function get(handler, url) {
 test("serverless handler health works with no database or secrets configured", async () => {
   const { handler, restore } = load({
     VERCEL: "1", DATABASE_URL: "", JWT_SECRET: "", NODE_ENV: "production",
+    ...noDelhivery,
   });
   try {
     assert.equal(typeof handler, "function");
@@ -49,6 +56,7 @@ test("health db probe reports unavailable without crashing", async () => {
   const { handler, restore } = load({
     VERCEL: "1", NODE_ENV: "production",
     DATABASE_URL: "postgres://user:secret@127.0.0.1:1/none",
+    ...noDelhivery,
   });
   try {
     const { status, body } = await get(handler, "/api/health?check=db");
@@ -58,4 +66,45 @@ test("health db probe reports unavailable without crashing", async () => {
   } finally {
     restore();
   }
+});
+
+async function healthWith(overrides) {
+  const { handler, restore } = load({
+    VERCEL: "1", DATABASE_URL: "", ...noDelhivery, ...overrides,
+  });
+  try {
+    return await get(handler, "/api/health");
+  } finally {
+    restore();
+  }
+}
+
+const completeDelhivery = {
+  DELHIVERY_ENVIRONMENT: "production",
+  DELHIVERY_API_BASE_URL: "https://track.delhivery.com",
+  DELHIVERY_API_TOKEN: "unit-test-token-value",
+  DELHIVERY_PICKUP_LOCATION: "Test Warehouse",
+  DELHIVERY_ORIGIN_PINCODE: "400001",
+  DELHIVERY_WEBHOOK_TOKEN: "w".repeat(32),
+};
+
+test("serverless handler starts with a complete production Delhivery configuration", async () => {
+  const { status } = await healthWith({ NODE_ENV: "production", ...completeDelhivery });
+  assert.equal(status, 200);
+});
+
+test("serverless handler refuses a partial production Delhivery configuration", async () => {
+  const { status, body } = await healthWith({
+    NODE_ENV: "production", ...completeDelhivery, DELHIVERY_ORIGIN_PINCODE: "",
+  });
+  assert.equal(status, 503);
+  assert.equal(body.status, "startup_failed");
+  assert.equal(JSON.stringify(body).includes("unit-test-token-value"), false);
+});
+
+test("serverless handler tolerates a partial Delhivery configuration outside production", async () => {
+  const { status } = await healthWith({
+    NODE_ENV: "development", ...completeDelhivery, DELHIVERY_ORIGIN_PINCODE: "",
+  });
+  assert.equal(status, 200);
 });

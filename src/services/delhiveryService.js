@@ -6,6 +6,15 @@ const orderTrackingRepository = require("../repositories/orderTrackingRepository
 const { parseScanPush } = require("./delhiveryTracking");
 const { getDefaultDelhiveryClient } = require("./delhiveryClient");
 const { recordOperation } = require("./delhiveryDiagnosticsService");
+const { sanitizePayload } = require("../utils/delhiveryDiagnosticsSanitizer");
+const {
+  classifyManifestResponse,
+  pickupReference,
+  isDefinitiveRefusal,
+} = require("./delhiveryResponses");
+
+const UUID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+const PICKUP_OUTCOMES = ["BOOKED", "NOT_BOOKED", "COMPLETED"];
 
 const ONLINE_PAYMENT_METHODS = new Set([
   "RAZORPAY",
@@ -30,7 +39,7 @@ function getPincode(address) {
   return pincode;
 }
 
-function verifyPrepaidServiceability(response, pincode) {
+function verifyServiceability(response, pincode, paymentMode = "Prepaid") {
   if (!response || !Array.isArray(response.delivery_codes)) {
     throw new AppError("Delhivery returned an unrecognized serviceability response.", 502);
   }
@@ -41,8 +50,9 @@ function verifyPrepaidServiceability(response, pincode) {
     return { serviceable: false, pincode, reason: "Pincode is not serviceable." };
   }
   const postalCode = record.postal_code;
+  const paymentFlag = paymentMode === "COD" ? postalCode.cod : postalCode.pre_paid;
   const serviceable =
-    String(postalCode.pre_paid || "").toUpperCase() === "Y" &&
+    String(paymentFlag || "").toUpperCase() === "Y" &&
     String(postalCode.remarks || "").trim() === "";
   return {
     serviceable,
@@ -51,8 +61,12 @@ function verifyPrepaidServiceability(response, pincode) {
     state: postalCode.state_code || null,
     reason: serviceable
       ? null
-      : postalCode.remarks || "Prepaid service is unavailable for this pincode.",
+      : postalCode.remarks || `${paymentMode} service is unavailable for this pincode.`,
   };
+}
+
+function verifyPrepaidServiceability(response, pincode) {
+  return verifyServiceability(response, pincode, "Prepaid");
 }
 
 function getPackageWeightGrams(order) {
@@ -363,17 +377,21 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
       },
     });
   } catch (error) {
-    await orderTrackingRepository.markShipmentOutcomeUnknown(
-      attempt.id,
-      error.message || "Delhivery did not confirm the shipment result.",
-    );
+    const detail = error.message || "Delhivery did not confirm the shipment result.";
+    const metadata = { http_status: error.providerStatus || null };
+    if (isDefinitiveRefusal(error)) {
+      await orderTrackingRepository.markShipmentFailed(attempt.id, detail, metadata);
+      throw new AppError(`Delhivery rejected the shipment request: ${detail}`, 422);
+    }
+    await orderTrackingRepository.markShipmentOutcomeUnknown(attempt.id, detail, metadata);
     throw new AppError(
-      "Delhivery did not confirm whether it created the shipment. Refresh tracking before retrying.",
+      "Delhivery did not confirm whether it created the shipment. Check the Delhivery panel and reconcile it before retrying.",
       error.statusCode === 504 ? 504 : 502,
     );
   }
 
-  const awb = extractCarrierField(result, "waybill");
+  const { outcome, awb, detail } = classifyManifestResponse(result, order.order_number);
+  const metadata = { manifest_response: sanitizePayload(result) };
   await recordOperation({
     operationName: "AWB_EXTRACTION",
     ...requestContext,
@@ -381,18 +399,19 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
     endpointPath: "internal/shipment/awb-extraction",
     requestPayload: { operation: "SHIPMENT_MANIFEST" },
     responsePayload: awb ? { waybill: awb } : result,
-    success: Boolean(awb),
-    errorCode: awb ? null : "AWB_NOT_RETURNED",
-    errorMessage: awb ? null : "Manifest response did not contain a waybill.",
+    success: outcome === "CREATED",
+    errorCode: outcome === "CREATED" ? null : `MANIFEST_${outcome}`,
+    errorMessage: detail,
     durationMs: 0,
   });
-  if (!awb) {
-    await orderTrackingRepository.markShipmentOutcomeUnknown(
-      attempt.id,
-      "Manifest response did not contain a waybill.",
-    );
+  if (outcome === "REJECTED") {
+    await orderTrackingRepository.markShipmentFailed(attempt.id, detail, metadata);
+    throw new AppError(`Delhivery rejected the shipment: ${detail}`, 422);
+  }
+  if (outcome !== "CREATED") {
+    await orderTrackingRepository.markShipmentOutcomeUnknown(attempt.id, detail, metadata);
     throw new AppError(
-      "Delhivery accepted the request without a recognizable waybill. Refresh tracking before retrying.",
+      "Delhivery did not confirm the shipment. Check the Delhivery panel and reconcile it before retrying.",
       502,
     );
   }
@@ -400,6 +419,7 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
     awb,
     shipmentReference: null,
     trackingUrl: null,
+    responseMetadata: metadata,
   });
   let reconciledEventCount;
   try {
@@ -528,7 +548,19 @@ async function getOrderShippingLabel(orderId, client = getDefaultDelhiveryClient
   return { label_url: labelUrl };
 }
 
-async function requestPickup({ adminId, pickupDate, pickupTime }, client = getDefaultDelhiveryClient()) {
+async function requestPickup(
+  { adminId, pickupDate, pickupTime, shipmentIds },
+  client = getDefaultDelhiveryClient(),
+) {
+  if (
+    shipmentIds !== undefined &&
+    (!Array.isArray(shipmentIds) ||
+      shipmentIds.length === 0 ||
+      !shipmentIds.every((id) => typeof id === "string" && UUID_PATTERN.test(id)) ||
+      new Set(shipmentIds).size !== shipmentIds.length)
+  ) {
+    throw new AppError("Select valid shipments for the pickup.", 400);
+  }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(pickupDate || "")) {
     throw new AppError("Enter a valid pickup date.", 400);
   }
@@ -559,27 +591,73 @@ async function requestPickup({ adminId, pickupDate, pickupTime }, client = getDe
     pickupDate,
     pickupTime: `${pickupTime}:00`,
     adminId,
+    shipmentIds,
   });
+  let response;
   try {
-    await client.createPickup({
+    response = await client.createPickup({
       pickup_time: `${pickupTime}:00`,
       pickup_date: pickupDate,
       pickup_location: env.delhiveryPickupLocation,
       expected_package_count: batch.expected_package_count,
     }, { orderNumber: null });
-    await orderTrackingRepository.updatePickupBatch(batch.id, "CREATED");
-    return {
-      ...batch,
-      status: "CREATED",
-      provider_reference: null,
-    };
   } catch (error) {
-    await orderTrackingRepository.updatePickupBatch(batch.id, "UNKNOWN");
-    throw new AppError(
-      "Delhivery did not confirm the pickup request. It will not be submitted again automatically.",
-      error.statusCode === 504 ? 504 : 502,
-    );
+    const refused = isDefinitiveRefusal(error);
+    await orderTrackingRepository.updatePickupBatch(batch.id, refused ? "FAILED" : "UNKNOWN", {
+      providerResponse: { http_status: error.providerStatus || null, message: error.message },
+    });
+    if (refused) {
+      throw new AppError(
+        `Delhivery rejected the pickup request: ${error.message} The shipments are available for a new request.`,
+        422,
+      );
+    }
+    throw unconfirmedPickup(error.statusCode === 504 ? 504 : 502);
   }
+  const providerReference = pickupReference(response);
+  await orderTrackingRepository.updatePickupBatch(
+    batch.id,
+    providerReference ? "CREATED" : "UNKNOWN",
+    { providerReference, providerResponse: sanitizePayload(response) },
+  );
+  if (!providerReference) throw unconfirmedPickup(502);
+  return { ...batch, status: "CREATED", provider_reference: providerReference };
+}
+
+function unconfirmedPickup(statusCode) {
+  return new AppError(
+    "Delhivery did not confirm the pickup request. It will not be submitted again. Check the Delhivery panel, then resolve the request.",
+    statusCode,
+  );
+}
+
+async function listPickupRequests() {
+  return orderTrackingRepository.listPickupRequests();
+}
+
+async function resolvePickupRequest(pickupRequestId, adminId, { outcome, reason, providerReference }) {
+  if (typeof pickupRequestId !== "string" || !UUID_PATTERN.test(pickupRequestId)) {
+    throw new AppError("Pickup request not found.", 404);
+  }
+  if (!PICKUP_OUTCOMES.includes(outcome)) {
+    throw new AppError("Choose BOOKED, NOT_BOOKED or COMPLETED.", 400);
+  }
+  const normalizedReason = typeof reason === "string" ? reason.trim() : "";
+  if (normalizedReason.length < 5 || normalizedReason.length > 500) {
+    throw new AppError("Provide a reconciliation reason between 5 and 500 characters.", 400);
+  }
+  const reference = providerReference === undefined || providerReference === ""
+    ? null
+    : pickupReference({ pickup_id: providerReference });
+  if (providerReference && !reference) {
+    throw new AppError("Enter a valid Delhivery pickup ID.", 400);
+  }
+  return orderTrackingRepository.resolvePickupRequest(pickupRequestId, {
+    outcome,
+    adminId,
+    reason: normalizedReason,
+    providerReference: reference,
+  });
 }
 
 async function refreshOrderTracking(orderId) {
@@ -638,6 +716,7 @@ function authenticateWebhook(request) {
 
 module.exports = {
   verifyPrepaidServiceability,
+  verifyServiceability,
   buildManifestPayload,
   prepareManifestPayload,
   extractCarrierField,
@@ -647,6 +726,8 @@ module.exports = {
   resolveUnknownOrderShipment,
   getOrderShippingLabel,
   requestPickup,
+  listPickupRequests,
+  resolvePickupRequest,
   refreshOrderTracking,
   processScanPush,
   authenticateWebhook,
