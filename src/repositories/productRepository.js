@@ -81,7 +81,7 @@ async function getProductRelations(id, availableStock = false) {
             p.is_new,
             p.sale,
             p.active,
-            CASE WHEN $2::BOOLEAN THEN p.stock ELSE GREATEST(
+            CASE WHEN $2::BOOLEAN THEN GREATEST(
               p.stock - COALESCE((
                 SELECT SUM(ir.quantity)
                 FROM inventory_reservations ir
@@ -92,7 +92,7 @@ async function getProductRelations(id, availableStock = false) {
                   AND ir.expires_at > NOW()
               ), 0),
               0
-            )::INTEGER END AS stock,
+            )::INTEGER ELSE p.stock END AS stock,
             p.badges,
             p.display_order,
             p.created_at,
@@ -125,9 +125,17 @@ async function getProductChildren(
       [id],
     ),
     pool.query(
-      `SELECT v.id, v.product_id, v.variant_name, v.size, v.sku,
+      `SELECT v.id, v.product_id, v.variant_name, v.image_url,
+            COALESCE((
+              SELECT SUM(rr.quantity)
+              FROM inventory_reservations rr
+              WHERE rr.variant_id = v.id
+                AND rr.status = 'RESERVED'
+                AND rr.stock_deducted = FALSE
+                AND rr.expires_at > NOW()
+            ), 0)::INTEGER AS reserved_stock, v.size, v.sku,
               v.price, v.original_price,
-              CASE WHEN $2::BOOLEAN THEN v.stock ELSE GREATEST(
+              CASE WHEN $2::BOOLEAN THEN GREATEST(
                 v.stock - COALESCE((
                   SELECT SUM(ir.quantity)
                   FROM inventory_reservations ir
@@ -137,7 +145,7 @@ async function getProductChildren(
                     AND ir.expires_at > NOW()
                 ), 0),
                 0
-              )::INTEGER END AS stock,
+              )::INTEGER ELSE v.stock END AS stock,
               v.active,
               v.display_order, v.created_at, v.updated_at,
               COALESCE(i.low_stock_threshold, 5) AS low_stock_threshold
@@ -498,6 +506,15 @@ async function getAllProducts(options = {}) {
               (SELECT json_agg(v ORDER BY v.display_order ASC, v.created_at ASC)
                FROM (
                  SELECT pv.id, pv.product_id, pv.variant_name, pv.size, pv.sku,
+                        pv.image_url,
+                        COALESCE((
+              SELECT SUM(rr.quantity)
+              FROM inventory_reservations rr
+              WHERE rr.variant_id = pv.id
+                AND rr.status = 'RESERVED'
+                AND rr.stock_deducted = FALSE
+                AND rr.expires_at > NOW()
+            ), 0)::INTEGER AS reserved_stock,
                         pv.price, pv.original_price,
                         ${variantStockSql} AS stock,
                         pv.active,
@@ -718,8 +735,12 @@ function formatProduct(
     ...(includeAvailableStock ? { available_stock: Math.max(stock, 0) } : {}),
     display_order: product.display_order,
     images,
-    variants: variants.map((variant) => ({
+    // Reserved quantities are only meaningful to administrators.
+    variants: variants.map(({ reserved_stock: reservedStock, ...variant }) => ({
       ...variant,
+      ...(includeAdminFields && reservedStock !== undefined
+        ? { reserved_stock: Number(reservedStock) }
+        : {}),
       low_stock_threshold: Number(
         variant.low_stock_threshold ?? DEFAULT_LOW_STOCK_THRESHOLD,
       ),
@@ -860,7 +881,7 @@ async function updateProduct(id, fields, variants = undefined, adminId = null) {
   try {
     await client.query("BEGIN");
     const productResult = await client.query(
-      "SELECT id FROM products WHERE id = $1 FOR UPDATE",
+      "SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE",
       [id],
     );
     if (!productResult.rows[0]) {
@@ -907,7 +928,7 @@ async function syncProductVariants(client, productId, variants, adminId) {
     `SELECT id, stock, original_price
      FROM product_variants
      WHERE product_id = $1
-     FOR UPDATE`,
+     FOR NO KEY UPDATE`,
     [productId],
   );
   const existingVariants = new Map(
@@ -1007,6 +1028,18 @@ async function syncProductVariants(client, productId, variants, adminId) {
       ],
     );
     retainedIds.push(variant.id);
+    // previous_stock is what the editor was showing. An untouched quantity is
+    // left alone, so saving other fields cannot put back units sold meanwhile.
+    if (variant.previous_stock !== undefined) {
+      if (stock === variant.previous_stock) continue;
+      if (variant.previous_stock !== Number(existing.stock)) {
+        const message =
+          "Stock changed while you were editing. Reload the product and try again.";
+        throw new AppError(message, 409, [
+          { field: `variants.${index}.stock`, message },
+        ]);
+      }
+    }
     await adjustVariantStock(
       client,
       productId,
@@ -1127,7 +1160,10 @@ async function deleteProductIfUnused(id) {
     }
 
     const images = await client.query(
-      "SELECT image_url FROM product_images WHERE product_id = $1",
+      `SELECT image_url FROM product_images WHERE product_id = $1
+       UNION
+       SELECT image_url FROM product_variants
+       WHERE product_id = $1 AND image_url IS NOT NULL`,
       [id],
     );
     await client.query(
@@ -1146,22 +1182,63 @@ async function deleteProductIfUnused(id) {
       return { status: "not_found" };
     }
 
-    const unsharedImages = await client.query(
-      `SELECT DISTINCT candidates.image_url
-       FROM UNNEST($1::TEXT[]) AS candidates(image_url)
-       WHERE NOT EXISTS (
-         SELECT 1
-         FROM product_images pi
-         WHERE pi.image_url = candidates.image_url
-       )`,
-      [images.rows.map((image) => image.image_url)],
+    const unsharedImages = await getUnreferencedImages(
+      images.rows.map((image) => image.image_url),
+      client,
     );
 
     await client.query("COMMIT");
-    return {
-      status: "deleted",
-      images: unsharedImages.rows.map((image) => image.image_url),
-    };
+    return { status: "deleted", images: unsharedImages };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Filters upload paths down to those no product or variant still points at.
+async function getUnreferencedImages(imageUrls, client = pool) {
+  if (!imageUrls.length) return [];
+  const { rows } = await client.query(
+    `SELECT DISTINCT candidates.image_url
+     FROM UNNEST($1::TEXT[]) AS candidates(image_url)
+     WHERE NOT EXISTS (
+       SELECT 1 FROM product_images pi
+       WHERE pi.image_url = candidates.image_url
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM product_variants pv
+       WHERE pv.image_url = candidates.image_url
+     )`,
+    [imageUrls],
+  );
+  return rows.map((row) => row.image_url);
+}
+
+// Sets (or clears, with null) a variant's image and reports the one it replaced.
+async function setVariantImage(productId, variantId, imageUrl) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const existing = await client.query(
+      `SELECT image_url FROM product_variants
+       WHERE product_id = $1 AND id = $2
+       FOR UPDATE`,
+      [productId, variantId],
+    );
+    if (!existing.rows[0]) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    await client.query(
+      `UPDATE product_variants
+       SET image_url = $3, updated_at = NOW()
+       WHERE product_id = $1 AND id = $2`,
+      [productId, variantId, imageUrl],
+    );
+    await client.query("COMMIT");
+    return { previousImageUrl: existing.rows[0].image_url };
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -1380,7 +1457,7 @@ async function deleteVariant(productId, variantId) {
     // Inventory transactions keep their snapshots; their variant_id becomes NULL.
     await client.query("DELETE FROM inventory WHERE variant_id = $1", [variantId]);
     const { rows } = await client.query(
-      "DELETE FROM product_variants WHERE id = $1 RETURNING id",
+      "DELETE FROM product_variants WHERE id = $1 RETURNING id, image_url",
       [variantId],
     );
     await client.query("COMMIT");
@@ -1394,6 +1471,8 @@ async function deleteVariant(productId, variantId) {
 }
 
 module.exports = {
+  getUnreferencedImages,
+  setVariantImage,
   getCategory,
   getSubcategory,
   getProductBySlug,

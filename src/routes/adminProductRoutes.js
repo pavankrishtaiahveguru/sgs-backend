@@ -2,6 +2,7 @@ const express = require("express");
 const productController = require("../controllers/productController");
 const validate = require("../middlewares/validateMiddleware");
 const productImageUpload = require("../middlewares/productImageUploadMiddleware");
+const singleImageUpload = require("../middlewares/singleImageUploadMiddleware");
 const {
   createProductSchema,
   updateProductSchema,
@@ -68,6 +69,17 @@ router.delete(
   "/:id/variants/:variantId",
   validate(variantIdParamsSchema, "params"),
   productController.removeVariant,
+);
+router.post(
+  "/:id/variants/:variantId/image",
+  validate(variantIdParamsSchema, "params"),
+  singleImageUpload,
+  productController.uploadVariantImage,
+);
+router.delete(
+  "/:id/variants/:variantId/image",
+  validate(variantIdParamsSchema, "params"),
+  productController.removeVariantImage,
 );
 
 module.exports = router;

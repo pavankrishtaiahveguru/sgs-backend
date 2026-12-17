@@ -29,6 +29,14 @@ async function cleanupProductImages(imageUrls, operation) {
   return successful;
 }
 
+// Removes stored files that nothing references any more.
+async function removeUnreferencedImages(imageUrls, operation) {
+  const unreferenced = await productRepository.getUnreferencedImages(
+    imageUrls.filter(Boolean),
+  );
+  return cleanupProductImages(unreferenced, operation);
+}
+
 async function validateRelationships(categoryId, subcategoryId) {
   const category = await productRepository.getCategory(categoryId);
   if (!category) throw new AppError("Category not found.", 404);
@@ -599,7 +607,11 @@ async function deleteImage(productId, imageId) {
   }
   const deleted = await productRepository.deleteProductImage(productId, imageId);
   if (!deleted) throw new AppError("Product image not found.", 404);
-  await storageService.deleteProductImage(deleted.image_url);
+  if (
+    !(await removeUnreferencedImages([deleted.image_url], "Product image removal"))
+  ) {
+    throw new AppError("Unable to remove the image from storage.", 503);
+  }
   return productRepository.getProductById(productId);
 }
 
@@ -645,6 +657,45 @@ async function deleteVariant(productId, variantId) {
       409,
     );
   }
+  if (deleted.image_url) {
+    await removeUnreferencedImages([deleted.image_url], "Variant deletion");
+  }
+}
+
+async function requireVariant(productId, variantId) {
+  const variant = await productRepository.getVariant(productId, variantId);
+  if (!variant) throw new AppError("Product variant not found.", 404);
+  return variant;
+}
+
+async function uploadVariantImage(productId, variantId, file) {
+  await requireVariant(productId, variantId);
+  if (!file) throw new AppError("Select a variant image.", 400);
+
+  const imageUrl = await storageService.uploadProductImage({ productId, file });
+  let result;
+  try {
+    result = await productRepository.setVariantImage(productId, variantId, imageUrl);
+  } catch (error) {
+    await cleanupProductImages([imageUrl], "Variant image database rollback");
+    throw error;
+  }
+  if (!result) {
+    await cleanupProductImages([imageUrl], "Variant image database rollback");
+    throw new AppError("Product variant not found.", 404);
+  }
+  await removeUnreferencedImages(
+    [result.previousImageUrl],
+    "Variant image replacement",
+  );
+  return productRepository.getProductById(productId, { includeAdminFields: true });
+}
+
+async function removeVariantImage(productId, variantId) {
+  const result = await productRepository.setVariantImage(productId, variantId, null);
+  if (!result) throw new AppError("Product variant not found.", 404);
+  await removeUnreferencedImages([result.previousImageUrl], "Variant image removal");
+  return productRepository.getProductById(productId, { includeAdminFields: true });
 }
 
 module.exports = {
@@ -665,4 +716,6 @@ module.exports = {
   createVariant,
   updateVariant,
   deleteVariant,
+  uploadVariantImage,
+  removeVariantImage,
 };

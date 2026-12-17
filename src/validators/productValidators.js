@@ -76,6 +76,8 @@ const productVariantSchema = z.object({
 });
 const productUpdateVariantSchema = productVariantSchema.extend({
   id: z.string().uuid().optional(),
+  // Quantity the editor was showing; guards against saving a stale figure.
+  previous_stock: z.number().int().min(0).optional(),
 });
 
 const variantSchema = z.object({

@@ -549,20 +549,22 @@ async function reserveInventory(orderId, items, expiresAt, client) {
   );
 
   for (const item of orderedItems) {
+    // NO KEY UPDATE: inserting the order item already holds a key-share lock on
+    // this row, and upgrading to FOR UPDATE deadlocks concurrent checkouts.
     const stockResult = item.variant_id
       ? await client.query(
           `SELECT v.stock, v.active AS variant_active, p.active AS product_active
            FROM product_variants v
            JOIN products p ON p.id = v.product_id
            WHERE v.id = $1 AND v.product_id = $2
-           FOR UPDATE OF v, p`,
+           FOR NO KEY UPDATE OF v, p`,
           [item.variant_id, item.product_id],
         )
       : await client.query(
           `SELECT stock, active AS product_active
            FROM products
            WHERE id = $1
-           FOR UPDATE`,
+           FOR NO KEY UPDATE`,
           [item.product_id],
         );
     const stockRow = stockResult.rows[0];
@@ -811,11 +813,11 @@ async function releaseReservations(orderId, client, note) {
     if (reservation.status !== "RESERVED") continue;
     const stockResult = reservation.variant_id
       ? await client.query(
-          `SELECT stock FROM product_variants WHERE id = $1 FOR UPDATE`,
+          `SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE`,
           [reservation.variant_id],
         )
       : await client.query(
-          `SELECT stock FROM products WHERE id = $1 FOR UPDATE`,
+          `SELECT stock FROM products WHERE id = $1 FOR NO KEY UPDATE`,
           [reservation.product_id],
         );
     if (!stockResult.rows[0]) {
@@ -901,11 +903,11 @@ async function commitReservedInventory(orderId, reservations, client) {
   for (const group of groups) {
     const stockResult = group.variant_id
       ? await client.query(
-          `SELECT stock FROM product_variants WHERE id = $1 FOR UPDATE`,
+          `SELECT stock FROM product_variants WHERE id = $1 FOR NO KEY UPDATE`,
           [group.variant_id],
         )
       : await client.query(
-          `SELECT stock FROM products WHERE id = $1 FOR UPDATE`,
+          `SELECT stock FROM products WHERE id = $1 FOR NO KEY UPDATE`,
           [group.product_id],
         );
     if (!stockResult.rows[0]) return false;

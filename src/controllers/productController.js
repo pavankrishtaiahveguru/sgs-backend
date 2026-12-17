@@ -108,6 +108,23 @@ const reorderImages = asyncHandler(async (request, response) => {
   success(response, "Product images reordered successfully.", { images });
 });
 
+const uploadVariantImage = asyncHandler(async (request, response) => {
+  const product = await productService.uploadVariantImage(
+    request.params.id,
+    request.params.variantId,
+    request.file,
+  );
+  success(response, "Variant image uploaded successfully.", { product });
+});
+
+const removeVariantImage = asyncHandler(async (request, response) => {
+  const product = await productService.removeVariantImage(
+    request.params.id,
+    request.params.variantId,
+  );
+  success(response, "Variant image removed successfully.", { product });
+});
+
 const createVariant = asyncHandler(async (request, response) => {
   const variant = await productService.createVariant(
     request.params.id,
@@ -149,4 +166,6 @@ module.exports = {
   createVariant,
   updateVariant,
   removeVariant,
+  uploadVariantImage,
+  removeVariantImage,
 };

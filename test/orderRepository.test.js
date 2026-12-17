@@ -294,7 +294,7 @@ test("reserveInventory returns a structured conflict when a selected variant is 
   let lockQuery = "";
   const client = {
     async query(sql, values = []) {
-      if (sql.includes("FROM product_variants v") && sql.includes("FOR UPDATE")) {
+      if (sql.includes("FROM product_variants v") && sql.includes("FOR NO KEY UPDATE")) {
         lockQuery = sql;
         assert.deepEqual(values, [variantId, "product-1"]);
         return {
@@ -338,7 +338,7 @@ test("reserveInventory returns a structured conflict when a selected variant is 
       return true;
     },
   );
-  assert.match(lockQuery, /FOR UPDATE OF v, p/);
+  assert.match(lockQuery, /FOR NO KEY UPDATE OF v, p/);
 });
 
 test("deducts multiple products and exact variants once after payment capture", async () => {

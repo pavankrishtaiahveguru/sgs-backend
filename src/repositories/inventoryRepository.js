@@ -111,7 +111,7 @@ async function adjustStock({
          FROM product_variants v
          JOIN products p ON p.id = v.product_id
          WHERE v.id = $1 AND v.product_id = $2
-         FOR UPDATE OF v`,
+         FOR NO KEY UPDATE OF v`,
         [variantId, productId],
       );
       if (!result.rows[0]) {
@@ -159,7 +159,7 @@ async function adjustStock({
         `SELECT id, stock
          FROM products
          WHERE id = $1
-         FOR UPDATE`,
+         FOR NO KEY UPDATE`,
         [productId],
       );
       if (!result.rows[0]) {
