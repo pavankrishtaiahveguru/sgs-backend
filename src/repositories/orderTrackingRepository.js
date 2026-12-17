@@ -1,6 +1,7 @@
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
 const { assertOrderCarrier, resolveOrderCarrier } = require("../utils/orderCarrier");
+const { insertOrderStatusHistory } = require("./orderRepository");
 
 const statusRank = {
   PENDING: -1,

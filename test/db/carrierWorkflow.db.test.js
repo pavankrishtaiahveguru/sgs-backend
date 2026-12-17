@@ -806,4 +806,188 @@ function registerTests() {
     assert.equal(byOperation.operations.length, 1);
     assert.equal(byOperation.operations[0].success, true);
   });
+
+  // ---- Manual reconciliation of an UNKNOWN Delhivery shipment ---------------
+
+  const REASON = "Checked in the Delhivery panel";
+
+  async function unknownShipment() {
+    const order = await delhivery();
+    const attempt = await orderTrackingRepository.reserveShipmentCreation(order.id, "fp");
+    await orderTrackingRepository.markShipmentOutcomeUnknown(attempt.id, "request timed out");
+    return { order, shipmentId: attempt.id };
+  }
+  const reconcile = (orderId, outcome) =>
+    delhiveryService.resolveUnknownOrderShipment(orderId, fx.adminId, { reason: REASON, ...outcome });
+  const shipmentOf = (orderId) =>
+    one("SELECT * FROM order_shipments WHERE order_id = $1", [orderId]);
+  const historyOf = async (orderId) =>
+    (await pool.query(
+      `SELECT status, source, actor_id, reason, description
+       FROM order_status_history WHERE order_id = $1`,
+      [orderId],
+    )).rows;
+  const orderOf = (orderId) => one("SELECT * FROM orders WHERE id = $1", [orderId]);
+  const historyEntry = (description) => ({
+    status: "CONFIRMED", source: "ADMIN", actor_id: fx.adminId, reason: REASON, description,
+  });
+
+  test("reconciliation with a matching waybill marks the shipment CREATED and records history", async () => {
+    const { order, shipmentId } = await unknownShipment();
+    const before = await orderOf(order.id);
+    const awb = `AWB${randomBytes(6).toString("hex")}`;
+
+    const result = await reconcile(order.id, { awb });
+
+    assert.equal(result.creation_status, "CREATED");
+    const row = await shipmentOf(order.id);
+    assert.deepEqual(
+      [row.id, row.creation_status, row.awb, row.last_error],
+      [shipmentId, "CREATED", awb, null],
+    );
+    assert.ok(row.shipment_created_at);
+    assert.deepEqual(await historyOf(order.id), [
+      historyEntry("Unresolved Delhivery request matched to an existing waybill."),
+    ]);
+    assert.deepEqual(await orderOf(order.id), before, "the order itself is not changed");
+  });
+
+  test("reconciliation as not created marks the shipment FAILED and retryable on the same row", async () => {
+    const { order, shipmentId } = await unknownShipment();
+
+    const result = await reconcile(order.id, { confirmedNotCreated: true });
+
+    assert.equal(result.creation_status, "FAILED");
+    const row = await shipmentOf(order.id);
+    assert.deepEqual(
+      [row.creation_status, row.awb, row.shipment_created_at, row.last_error],
+      ["FAILED", null, null, REASON],
+    );
+    assert.deepEqual(await historyOf(order.id), [
+      historyEntry("Unresolved Delhivery request confirmed not created by the carrier."),
+    ]);
+    const retry = await orderTrackingRepository.reserveShipmentCreation(order.id, "fp-retry");
+    assert.equal(retry.id, shipmentId);
+    assert.equal(await shipmentRows(order.id), 1);
+  });
+
+  test("a failure at commit rolls back the shipment and the history together", async (t) => {
+    for (const outcome of [{ awb: `AWB${randomBytes(6).toString("hex")}` }, { confirmedNotCreated: true }]) {
+      const { order } = await unknownShipment();
+      const before = await shipmentOf(order.id);
+      let writes = null;
+      const connect = pool.connect.bind(pool);
+      const mock = t.mock.method(pool, "connect", (callback) => {
+        // pool.query() connects with a callback; leave those connections alone.
+        if (callback) return connect(callback);
+        return connect().then((client) => ({
+          async query(sql, values) {
+            if (sql === "COMMIT") {
+              // Both writes are visible inside the transaction before it fails.
+              const inside = await client.query(
+                `SELECT s.creation_status,
+                        (SELECT COUNT(*) FROM order_status_history h WHERE h.order_id = s.order_id) AS history
+                 FROM order_shipments s WHERE s.order_id = $1`,
+                [order.id],
+              );
+              writes = inside.rows[0];
+              throw new Error("injected commit failure");
+            }
+            return client.query(sql, values);
+          },
+          release: () => client.release(),
+        }));
+      });
+      await assert.rejects(reconcile(order.id, outcome), /injected commit failure/);
+      mock.mock.restore();
+
+      assert.deepEqual(
+        { ...writes },
+        { creation_status: outcome.awb ? "CREATED" : "FAILED", history: "1" },
+      );
+      assert.deepEqual(await shipmentOf(order.id), before);
+      assert.equal(before.creation_status, "UNKNOWN");
+      assert.deepEqual(await historyOf(order.id), []);
+    }
+  });
+
+  test("reconciliation validation still rejects bad requests and changes nothing", async () => {
+    const { order } = await unknownShipment();
+    const before = await shipmentOf(order.id);
+    for (const outcome of [
+      {},
+      { confirmedNotCreated: "true" },
+      { awb: "AWB12345", confirmedNotCreated: true },
+      { awb: "no spaces allowed" },
+      { awb: "AWB12345", reason: "no" },
+    ]) {
+      await assert.rejects(reconcile(order.id, outcome), (error) => error.statusCode === 400);
+    }
+    assert.deepEqual(await shipmentOf(order.id), before);
+    assert.deepEqual(await historyOf(order.id), []);
+
+    const booking = await delhivery();
+    await orderTrackingRepository.reserveShipmentCreation(booking.id, "fp");
+    await assert.rejects(
+      reconcile(booking.id, { confirmedNotCreated: true }),
+      (error) => error.statusCode === 409 && /ten minutes/.test(error.message),
+    );
+    const missing = await delhivery();
+    await assert.rejects(
+      reconcile(missing.id, { confirmedNotCreated: true }),
+      (error) => error.statusCode === 404,
+    );
+  });
+
+  test("reconciliation leaves other records alone and cannot be applied twice", async () => {
+    const bystander = await unknownShipment();
+    const bystanderBefore = [await shipmentOf(bystander.order.id), await orderOf(bystander.order.id)];
+    const { order } = await unknownShipment();
+
+    const results = await Promise.allSettled([
+      reconcile(order.id, { awb: `AWB${randomBytes(6).toString("hex")}` }),
+      reconcile(order.id, { confirmedNotCreated: true }),
+    ]);
+    assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+    assert.equal(results.find((r) => r.status === "rejected").reason.statusCode, 409);
+    const settled = await shipmentOf(order.id);
+    await assert.rejects(
+      reconcile(order.id, { confirmedNotCreated: true }),
+      (error) => error.statusCode === 409,
+    );
+    assert.deepEqual(await shipmentOf(order.id), settled);
+    assert.equal((await historyOf(order.id)).length, 1);
+
+    assert.deepEqual(
+      [await shipmentOf(bystander.order.id), await orderOf(bystander.order.id)],
+      bystanderBefore,
+    );
+    assert.deepEqual(await historyOf(bystander.order.id), []);
+  });
+
+  test("the reconciliation route still requires an active administrator", async (t) => {
+    const app = require("../../src/app");
+    const jwt = require("jsonwebtoken");
+    const { order } = await unknownShipment();
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise((done) => server.once("listening", done));
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${server.address().port}/api/admin/orders/${order.id}/shipping/resolve-unknown`;
+    const send = (claims) =>
+      originalFetch(url, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          ...(claims ? { Authorization: `Bearer ${jwt.sign(claims, env.jwtSecret)}` } : {}),
+        },
+        body: JSON.stringify({ confirmed_not_created: true, reason: REASON }),
+      });
+
+    assert.equal((await send(null)).status, 401);
+    assert.equal((await send({ type: "customer", sub: fx.userId })).status, 403);
+    assert.equal((await send({ type: "admin", role: "admin", sub: randomUUID() })).status, 403);
+    assert.equal((await shipmentOf(order.id)).creation_status, "UNKNOWN");
+    assert.equal((await send({ type: "admin", role: "admin", sub: fx.adminId })).status, 200);
+    assert.equal((await shipmentOf(order.id)).creation_status, "FAILED");
+  });
 }
