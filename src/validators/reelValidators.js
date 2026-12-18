@@ -26,19 +26,15 @@ const instagramUrl = z
   );
 
 const createReelSchema = z.object({
-  title: z.string().trim().min(1).max(180),
   reel_url: instagramUrl,
-  category: z.string().trim().max(120).optional().nullable(),
   position: z.coerce.number().int().min(1),
   active: activeValue.optional().default(true),
 });
 
 const updateReelSchema = z
   .object({
-    title: z.string().trim().min(1).max(180).optional(),
     reel_url: instagramUrl.optional(),
-    category: z.string().trim().max(120).optional().nullable(),
-    position: z.coerce.number().int().min(1).optional(),
+      position: z.coerce.number().int().min(1).optional(),
     active: activeValue.optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {

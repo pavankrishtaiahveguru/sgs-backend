@@ -8,7 +8,6 @@ const {
 
 test("validates Instagram Reel URLs and reel fields", () => {
   const reel = createReelSchema.parse({
-    title: "New Jewellery Collection",
     reel_url: "https://www.instagram.com/reel/ABC123/",
     position: "2",
     active: "true",
@@ -18,7 +17,6 @@ test("validates Instagram Reel URLs and reel fields", () => {
 
   assert.equal(
     createReelSchema.safeParse({
-      title: "Invalid",
       reel_url: "https://google.com",
       position: 1,
     }).success,
@@ -53,4 +51,33 @@ test("validates reel reorder IDs and unique positions", () => {
     }).success,
     false,
   );
+});
+
+test("reel creation requires only a valid URL and position; title/category are ignored", () => {
+  const parsed = createReelSchema.parse({
+    reel_url: "https://www.instagram.com/reel/ABC123/",
+    position: 1,
+    title: "Legacy title",
+    category: "Legacy category",
+  });
+  assert.equal(Object.hasOwn(parsed, "title"), false);
+  assert.equal(Object.hasOwn(parsed, "category"), false);
+  assert.equal(parsed.active, true);
+
+  assert.equal(createReelSchema.safeParse({ position: 1 }).success, false);
+  assert.equal(
+    createReelSchema.safeParse({ reel_url: "", position: 1 }).success,
+    false,
+  );
+});
+
+test("reel updates work without title/category and still validate the URL", () => {
+  assert.deepEqual(updateReelSchema.parse({ position: "3", title: "x" }), {
+    position: 3,
+  });
+  assert.equal(
+    updateReelSchema.safeParse({ reel_url: "https://example.com/reel/1" }).success,
+    false,
+  );
+  assert.equal(updateReelSchema.safeParse({ title: "only legacy" }).success, false);
 });

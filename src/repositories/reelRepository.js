@@ -3,9 +3,7 @@ const pool = require("../config/database");
 function formatReel(row) {
   return {
     id: row.id,
-    title: row.title,
     reel_url: row.url,
-    category: row.category,
     thumbnail: row.thumbnail,
     position: row.position,
     active: row.active,
@@ -16,7 +14,7 @@ function formatReel(row) {
 
 async function getAll() {
   const { rows } = await pool.query(
-    `SELECT id, url, title, category, thumbnail, position,
+    `SELECT id, url, thumbnail, position,
             active, created_at, updated_at
      FROM instagram_reels
      ORDER BY position ASC, created_at ASC`,
@@ -26,7 +24,7 @@ async function getAll() {
 
 async function getById(id) {
   const { rows } = await pool.query(
-    `SELECT id, url, title, category, thumbnail, position,
+    `SELECT id, url, thumbnail, position,
             active, created_at, updated_at
      FROM instagram_reels
      WHERE id = $1
@@ -50,14 +48,12 @@ async function positionExists(position, excludeId = null) {
 async function createReel(fields) {
   const { rows } = await pool.query(
     `INSERT INTO instagram_reels (
-       url, title, category, thumbnail, position, display_order, active
+       url, thumbnail, position, display_order, active
      )
-     VALUES ($1,$2,$3,$4,$5,$5,$6)
+     VALUES ($1,$2,$3,$3,$4)
      RETURNING id`,
     [
       fields.reel_url,
-      fields.title,
-      fields.category,
       fields.thumbnail,
       fields.position,
       fields.active,
@@ -165,7 +161,7 @@ async function reorderReels(items) {
 
 async function getPublicReels() {
   const { rows } = await pool.query(
-    `SELECT id, url AS reel_url, title, thumbnail, position
+    `SELECT id, url AS reel_url, thumbnail, position
      FROM instagram_reels
      WHERE active = TRUE
      ORDER BY position ASC, created_at ASC`,
