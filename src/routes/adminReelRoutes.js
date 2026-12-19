@@ -1,7 +1,7 @@
 const express = require("express");
 const reelController = require("../controllers/reelController");
 const validate = require("../middlewares/validateMiddleware");
-const reelThumbnailUpload = require("../middlewares/reelThumbnailUploadMiddleware");
+const reelMediaUpload = require("../middlewares/reelMediaUploadMiddleware");
 const {
   createReelSchema,
   updateReelSchema,
@@ -19,7 +19,7 @@ router.patch(
 );
 router.post(
   "/",
-  reelThumbnailUpload,
+  reelMediaUpload,
   validate(createReelSchema),
   reelController.create,
 );
@@ -30,7 +30,7 @@ router.get(
 );
 router.put(
   "/:id",
-  reelThumbnailUpload,
+  reelMediaUpload,
   validate(reelIdParamsSchema, "params"),
   validate(updateReelSchema),
   reelController.update,

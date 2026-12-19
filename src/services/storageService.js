@@ -3,6 +3,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { env } = require("../config/env");
 const { validateImageFile } = require("../utils/imageValidation");
+const { validateVideoFile } = require("../utils/videoValidation");
 const AppError = require("../utils/appError");
 
 const UPLOAD_FOLDERS = new Set([
@@ -16,6 +17,9 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IMAGE_FILENAME_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp)$/i;
+
+const VIDEO_FILENAME_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:mp4|webm)$/i;
 
 function isWithinDirectory(root, candidate) {
   const relativePath = path.relative(root, candidate);
@@ -45,11 +49,11 @@ async function ensureUploadRoot() {
   return uploadRoot;
 }
 
-async function uploadImage({ folder, entityId, file }) {
+async function uploadImage({ folder, entityId, file, validate = validateImageFile }) {
   if (!UPLOAD_FOLDERS.has(folder) || !UUID_PATTERN.test(entityId || "")) {
     throw new AppError("Invalid image storage location.", 400);
   }
-  const { extension } = validateImageFile(file);
+  const { extension } = validate(file);
   const uploadRoot = await ensureUploadRoot();
   const entityDirectory = path.resolve(uploadRoot, folder, entityId);
   if (!isWithinDirectory(uploadRoot, entityDirectory)) {
@@ -91,7 +95,7 @@ async function uploadImage({ folder, entityId, file }) {
   return `/uploads/${folder}/${entityId}/${filename}`;
 }
 
-async function deleteImage(imageUrl, expectedFolder) {
+async function deleteImage(imageUrl, expectedFolder, filenamePattern = IMAGE_FILENAME_PATTERN) {
   if (!imageUrl || typeof imageUrl !== "string") return;
   if (!imageUrl.startsWith("/uploads/")) return;
 
@@ -102,7 +106,7 @@ async function deleteImage(imageUrl, expectedFolder) {
     !match ||
     match[1] !== expectedFolder ||
     !UUID_PATTERN.test(match[2]) ||
-    !IMAGE_FILENAME_PATTERN.test(match[3])
+    !filenamePattern.test(match[3])
   ) {
     throw new AppError("Invalid local image reference.", 400);
   }
@@ -162,6 +166,23 @@ function uploadReelThumbnail({ reelId, file }) {
   return uploadImage({ folder: "instagram-reels", entityId: reelId, file });
 }
 
+async function uploadReelVideo({ reelId, file }) {
+  // Vercel's filesystem is temporary: a video saved there would disappear.
+  // Refuse the upload instead of recording a URL that will stop working.
+  if (process.env.VERCEL) {
+    throw new AppError(
+      "Video upload needs persistent storage, which is not configured on this deployment.",
+      503,
+    );
+  }
+  return uploadImage({
+    folder: "instagram-reels",
+    entityId: reelId,
+    file,
+    validate: validateVideoFile,
+  });
+}
+
 function uploadSubcategoryImage({ subcategoryId, file }) {
   return uploadImage({ folder: "subcategories", entityId: subcategoryId, file });
 }
@@ -180,6 +201,10 @@ function deleteBannerImage(imageUrl) {
 
 function deleteReelThumbnail(imageUrl) {
   return deleteImage(imageUrl, "instagram-reels");
+}
+
+function deleteReelVideo(videoUrl) {
+  return deleteImage(videoUrl, "instagram-reels", VIDEO_FILENAME_PATTERN);
 }
 
 function deleteSubcategoryImage(imageUrl) {
@@ -203,6 +228,8 @@ module.exports = {
   deleteBannerImage,
   uploadReelThumbnail,
   deleteReelThumbnail,
+  uploadReelVideo,
+  deleteReelVideo,
   uploadSubcategoryImage,
   deleteSubcategoryImage,
 };

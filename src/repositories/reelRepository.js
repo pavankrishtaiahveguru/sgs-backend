@@ -5,6 +5,7 @@ function formatReel(row) {
     id: row.id,
     reel_url: row.url,
     thumbnail: row.thumbnail,
+    video_url: row.video_url ?? null,
     position: row.position,
     active: row.active,
     created_at: row.created_at,
@@ -14,7 +15,7 @@ function formatReel(row) {
 
 async function getAll() {
   const { rows } = await pool.query(
-    `SELECT id, url, thumbnail, position,
+    `SELECT id, url, thumbnail, video_url, position,
             active, created_at, updated_at
      FROM instagram_reels
      ORDER BY position ASC, created_at ASC`,
@@ -24,7 +25,7 @@ async function getAll() {
 
 async function getById(id) {
   const { rows } = await pool.query(
-    `SELECT id, url, thumbnail, position,
+    `SELECT id, url, thumbnail, video_url, position,
             active, created_at, updated_at
      FROM instagram_reels
      WHERE id = $1
@@ -48,18 +49,27 @@ async function positionExists(position, excludeId = null) {
 async function createReel(fields) {
   const { rows } = await pool.query(
     `INSERT INTO instagram_reels (
-       url, thumbnail, position, display_order, active
+       url, thumbnail, video_url, position, display_order, active
      )
-     VALUES ($1,$2,$3,$3,$4)
+     VALUES ($1,$2,$3,$4,$4,$5)
      RETURNING id`,
     [
       fields.reel_url,
       fields.thumbnail,
+      fields.video_url,
       fields.position,
       fields.active,
     ],
   );
   return getById(rows[0].id);
+}
+
+async function isVideoReferenced(videoUrl) {
+  const { rows } = await pool.query(
+    "SELECT id FROM instagram_reels WHERE video_url = $1 LIMIT 1",
+    [videoUrl],
+  );
+  return Boolean(rows[0]);
 }
 
 async function updateReel(id, fields) {
@@ -161,7 +171,7 @@ async function reorderReels(items) {
 
 async function getPublicReels() {
   const { rows } = await pool.query(
-    `SELECT id, url AS reel_url, thumbnail, position
+    `SELECT id, url AS reel_url, thumbnail, video_url, position
      FROM instagram_reels
      WHERE active = TRUE
      ORDER BY position ASC, created_at ASC`,
@@ -174,6 +184,7 @@ module.exports = {
   getById,
   positionExists,
   createReel,
+  isVideoReferenced,
   updateReel,
   deleteAndReindex,
   reorderReels,

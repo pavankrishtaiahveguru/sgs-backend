@@ -29,26 +29,40 @@ async function getAdmin(id) {
   return reel;
 }
 
-async function createReel(data, file) {
+// Runs after the record has changed, so any remaining match is another reel.
+async function cleanupReelVideo(videoUrl, operation) {
+  if (!videoUrl) return true;
+  try {
+    if (await reelRepository.isVideoReferenced(videoUrl)) return true;
+    await storageService.deleteReelVideo(videoUrl);
+    return true;
+  } catch (error) {
+    storageService.reportCleanupFailure(operation, error);
+    return false;
+  }
+}
+
+async function createReel(data, file, videoFile) {
   await validatePosition(data.position);
-  if (!file) throw new AppError("Thumbnail image is required.", 400);
+  if (!videoFile) throw new AppError("Reel video is required.", 400);
 
   const reelId = randomUUID();
-  let thumbnail;
+  let thumbnail = null;
+  let videoUrl = null;
   try {
-    thumbnail = await storageService.uploadReelThumbnail({ reelId, file });
+    videoUrl = await storageService.uploadReelVideo({ reelId, file: videoFile });
+    if (file) {
+      thumbnail = await storageService.uploadReelThumbnail({ reelId, file });
+    }
+    return await reelRepository.createReel({ ...data, thumbnail, video_url: videoUrl });
   } catch (error) {
-    throw error;
-  }
-  try {
-    return await reelRepository.createReel({ ...data, thumbnail });
-  } catch (error) {
-    await cleanupReelThumbnail(thumbnail, "Reel creation rollback");
+    if (thumbnail) await cleanupReelThumbnail(thumbnail, "Reel creation rollback");
+    await cleanupReelVideo(videoUrl, "Reel creation rollback");
     throw error;
   }
 }
 
-async function updateReel(id, data, file) {
+async function updateReel(id, data, file, videoFile) {
   const existing = await reelRepository.getById(id);
   if (!existing) throw new AppError("Reel not found.", 404);
   const position = data.position ?? existing.position;
@@ -59,6 +73,7 @@ async function updateReel(id, data, file) {
   delete fields.reel_url;
 
   let uploadedThumbnail = null;
+  let uploadedVideo = null;
   let updated;
   try {
     if (file) {
@@ -68,12 +83,17 @@ async function updateReel(id, data, file) {
       });
       fields.thumbnail = uploadedThumbnail;
     }
+    if (videoFile) {
+      uploadedVideo = await storageService.uploadReelVideo({ reelId: id, file: videoFile });
+      fields.video_url = uploadedVideo;
+    }
     updated = await reelRepository.updateReel(id, fields);
     if (!updated) throw new AppError("Reel not found.", 404);
   } catch (error) {
     if (uploadedThumbnail) {
       await cleanupReelThumbnail(uploadedThumbnail, "Reel update rollback");
     }
+    await cleanupReelVideo(uploadedVideo, "Reel update rollback");
     throw error;
   }
   if (
@@ -89,15 +109,26 @@ async function updateReel(id, data, file) {
       502,
     );
   }
+  if (
+    uploadedVideo &&
+    !(await cleanupReelVideo(existing.video_url, "Previous reel video replacement"))
+  ) {
+    throw new AppError(
+      "Reel was updated, but its previous video could not be removed from storage.",
+      502,
+    );
+  }
   return updated;
 }
 
 async function deleteReel(id) {
   const reel = await reelRepository.deleteAndReindex(id);
   if (!reel) throw new AppError("Reel not found.", 404);
-  if (!(await cleanupReelThumbnail(reel.thumbnail, "Reel deletion"))) {
+  const thumbnailRemoved = await cleanupReelThumbnail(reel.thumbnail, "Reel deletion");
+  const videoRemoved = await cleanupReelVideo(reel.video_url, "Reel deletion");
+  if (!thumbnailRemoved || !videoRemoved) {
     throw new AppError(
-      "Reel was deleted, but its thumbnail could not be removed from storage.",
+      "Reel was deleted, but its media could not be removed from storage.",
       502,
     );
   }

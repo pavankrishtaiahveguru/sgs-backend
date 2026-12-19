@@ -286,8 +286,8 @@ Adjustments use `type: add|remove|set`, a non-negative quantity, and an optional
 | `GET` | `/api/instagram-reels` | Public |
 | `GET` | `/api/admin/instagram-reels` | Admin |
 | `GET` | `/api/admin/instagram-reels/:id` | Admin |
-| `POST` | `/api/admin/instagram-reels` | Admin; thumbnail upload |
-| `PUT` | `/api/admin/instagram-reels/:id` | Admin |
+| `POST` | `/api/admin/instagram-reels` | Admin; `multipart/form-data` with `video` (required, MP4/WebM, `MAX_VIDEO_SIZE_MB`, default 25) and optional `thumbnail`. Needs migration 041 and persistent disk (refused on Vercel) |
+| `PUT` | `/api/admin/instagram-reels/:id` | Admin; optional replacement `video` and `thumbnail` |
 | `DELETE` | `/api/admin/instagram-reels/:id` | Admin |
 | `PATCH` | `/api/admin/instagram-reels/reorder` | Admin |
 

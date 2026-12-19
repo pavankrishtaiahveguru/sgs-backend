@@ -114,6 +114,7 @@ const env = {
     process.env.UPLOAD_DIR || (process.env.VERCEL ? "sgs-uploads" : "uploads"),
   ),
   maxImageSizeMb: Number(process.env.MAX_IMAGE_SIZE_MB || 5),
+  maxVideoSizeMb: Number(process.env.MAX_VIDEO_SIZE_MB || 25),
   adminEmail: process.env.ADMIN_EMAIL,
   adminPassword: process.env.ADMIN_PASSWORD,
 };
@@ -236,6 +237,9 @@ function validateEnvironment({ requireDatabase = true } = {}) {
   }
   if (!Number.isFinite(env.maxImageSizeMb) || env.maxImageSizeMb <= 0) {
     throw new Error("MAX_IMAGE_SIZE_MB must be a positive number.");
+  }
+  if (!Number.isFinite(env.maxVideoSizeMb) || env.maxVideoSizeMb <= 0) {
+    throw new Error("MAX_VIDEO_SIZE_MB must be a positive number.");
   }
   if (
     !Number.isInteger(env.delhiveryDiagnosticsRetentionDays) ||

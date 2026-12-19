@@ -81,3 +81,18 @@ test("reel updates work without title/category and still validate the URL", () =
   );
   assert.equal(updateReelSchema.safeParse({ title: "only legacy" }).success, false);
 });
+
+test("Instagram URLs are normalized and tracking parameters removed", () => {
+  const { reel_url } = createReelSchema.parse({
+    reel_url: "https://instagram.com/reels/DgX0XhjtB2e/?igsh=abc&utm_source=qr",
+    position: 1,
+  });
+  assert.equal(reel_url, "https://www.instagram.com/reel/DgX0XhjtB2e/");
+  for (const bad of [
+    "http://www.instagram.com/reel/DgX0XhjtB2e/",
+    "https://instagram.com.evil.test/reel/DgX0XhjtB2e/",
+    "https://www.instagram.com/shringar.general_store.kmr",
+  ]) {
+    assert.equal(createReelSchema.safeParse({ reel_url: bad, position: 1 }).success, false, bad);
+  }
+});

@@ -13,7 +13,11 @@ const getAdmin = asyncHandler(async (request, response) => {
 });
 
 const create = asyncHandler(async (request, response) => {
-  const reel = await reelService.createReel(request.body, request.file);
+  const reel = await reelService.createReel(
+    request.body,
+    request.thumbnailFile,
+    request.videoFile,
+  );
   success(response, "Instagram reel created successfully.", { reel }, 201);
 });
 
@@ -21,7 +25,8 @@ const update = asyncHandler(async (request, response) => {
   const reel = await reelService.updateReel(
     request.params.id,
     request.body,
-    request.file,
+    request.thumbnailFile,
+    request.videoFile,
   );
   success(response, "Instagram reel updated successfully.", { reel });
 });
