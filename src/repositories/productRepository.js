@@ -52,6 +52,23 @@ async function getActiveNestedSubcategoryInScope(
   return rows[0] || null;
 }
 
+// Storefront filter validation helpers (hierarchy of a multi-select filter).
+async function getSubcategoriesByIds(ids) {
+  const { rows } = await pool.query(
+    "SELECT id, category_id, active FROM subcategories WHERE id = ANY($1::UUID[])",
+    [ids],
+  );
+  return rows;
+}
+
+async function getNestedSubcategoriesByIds(ids) {
+  const { rows } = await pool.query(
+    "SELECT id, subcategory_id, active FROM nested_subcategories WHERE id = ANY($1::UUID[])",
+    [ids],
+  );
+  return rows;
+}
+
 async function getProductBySlug(slug, excludeId = null) {
   const { rows } = await pool.query(
     `SELECT id FROM products
@@ -345,6 +362,7 @@ function buildProductListConditions({
   scopeCategoryId = null,
   scopeSubcategoryId = null,
   nestedSubcategoryId = null,
+  nestedSubcategoryIds = [],
   scopeNestedSubcategoryId = null,
   featured = false,
   search = null,
@@ -394,9 +412,10 @@ function buildProductListConditions({
       `p.nested_subcategory_id = ${addParam(scopeNestedSubcategoryId, "UUID")}`,
     );
   }
-  if (nestedSubcategoryId) {
+  const nestedFilter = uniqueValues(nestedSubcategoryId, nestedSubcategoryIds);
+  if (nestedFilter.length) {
     conditions.push(
-      `p.nested_subcategory_id = ${addParam(nestedSubcategoryId, "UUID")}`,
+      `p.nested_subcategory_id = ANY(${addParam(nestedFilter, "UUID[]")})`,
     );
   }
 
@@ -642,7 +661,7 @@ async function getProductFilterFacets({
     );
   }
   const scopedWhere = scopeConditions.join("\n           AND ");
-  const [priceResult, categoryResult, subcategoryResult, availabilityResult, badgeResult] =
+  const [priceResult, categoryResult, subcategoryResult, nestedResult, availabilityResult, badgeResult] =
     await Promise.all([
       pool.query(
         `SELECT MIN(p.price) AS min_price,
@@ -672,6 +691,21 @@ async function getProductFilterFacets({
            AND p.subcategory_id IS NOT NULL
          GROUP BY p.subcategory_id, p.category_id, s.name, s.display_order
          ORDER BY s.display_order ASC, s.name ASC`,
+        scopeParams,
+      ),
+      pool.query(
+        `SELECT p.nested_subcategory_id AS id,
+                p.subcategory_id,
+                p.category_id,
+                ns.name,
+                COUNT(*)::INTEGER AS products_count
+         ${baseFrom}
+         JOIN nested_subcategories ns ON ns.id = p.nested_subcategory_id
+         WHERE ${scopedWhere}
+           AND ns.active = TRUE
+         GROUP BY p.nested_subcategory_id, p.subcategory_id, p.category_id,
+                  ns.name, ns.display_order
+         ORDER BY ns.display_order ASC, ns.name ASC`,
         scopeParams,
       ),
       pool.query(
@@ -708,6 +742,13 @@ async function getProductFilterFacets({
     })),
     subcategories: subcategoryResult.rows.map((row) => ({
       id: row.id,
+      category_id: row.category_id,
+      name: row.name,
+      products_count: Number(row.products_count),
+    })),
+    nestedSubcategories: nestedResult.rows.map((row) => ({
+      id: row.id,
+      subcategory_id: row.subcategory_id,
       category_id: row.category_id,
       name: row.name,
       products_count: Number(row.products_count),
@@ -1541,6 +1582,8 @@ async function deleteVariant(productId, variantId) {
 }
 
 module.exports = {
+  publicProductVisibilitySql,
+  availableProductSql,
   getUnreferencedImages,
   setVariantImage,
   getCategory,
@@ -1555,6 +1598,8 @@ module.exports = {
   getPublicProductIdById,
   getAllProducts,
   getProductFilterFacets,
+  getSubcategoriesByIds,
+  getNestedSubcategoriesByIds,
   createProductWithChildren,
   updateProduct,
   deleteProductIfUnused,

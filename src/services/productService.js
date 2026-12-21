@@ -94,6 +94,55 @@ async function validateNestedFilter(nestedId, subcategoryId, categoryId) {
   }
 }
 
+// Storefront multi-select filter (global Shop): every selected subcategory must
+// exist, be active and belong to one of the selected categories, and every
+// selected nested style must be active and belong to one of the selected
+// subcategories. Invalid hierarchies are rejected instead of returning an empty
+// list that looks like "no products".
+async function validateFilterHierarchy({
+  categoryIds = [],
+  subcategoryIds = [],
+  nestedSubcategoryIds = [],
+}) {
+  const hierarchyError = (message) => new AppError(message, 400);
+  if (subcategoryIds.length) {
+    const found = await productRepository.getSubcategoriesByIds(subcategoryIds);
+    const byId = new Map(found.map((row) => [row.id, row]));
+    for (const id of subcategoryIds) {
+      const row = byId.get(id);
+      if (!row || row.active === false) {
+        throw hierarchyError("Selected subcategory was not found.");
+      }
+      if (categoryIds.length && !categoryIds.includes(row.category_id)) {
+        throw hierarchyError(
+          "Selected subcategory does not belong to the selected category.",
+        );
+      }
+    }
+  }
+  if (nestedSubcategoryIds.length) {
+    if (!subcategoryIds.length) {
+      throw hierarchyError(
+        "Select a subcategory before filtering by nested subcategory.",
+      );
+    }
+    const found =
+      await productRepository.getNestedSubcategoriesByIds(nestedSubcategoryIds);
+    const byId = new Map(found.map((row) => [row.id, row]));
+    for (const id of nestedSubcategoryIds) {
+      const row = byId.get(id);
+      if (!row || row.active === false) {
+        throw hierarchyError("Selected nested subcategory was not found.");
+      }
+      if (!subcategoryIds.includes(row.subcategory_id)) {
+        throw hierarchyError(
+          "Selected nested subcategory does not belong to the selected subcategory.",
+        );
+      }
+    }
+  }
+}
+
 function validatePricing(price, originalPrice) {
   if (price <= 0) throw new AppError("Price must be greater than 0.", 400);
   if (originalPrice !== null && originalPrice !== undefined) {
@@ -299,6 +348,7 @@ async function listPublicProducts({
   category,
   subcategory_id,
   subcategory,
+  nested_subcategory,
   scope_category_id,
   scope_subcategory_id,
   nested_subcategory_id,
@@ -332,6 +382,16 @@ async function listPublicProducts({
     );
   }
 
+  await validateFilterHierarchy({
+    categoryIds: category?.length
+      ? category
+      : scope_category_id
+        ? [scope_category_id]
+        : [],
+    subcategoryIds: subcategory || [],
+    nestedSubcategoryIds: nested_subcategory || [],
+  });
+
   const repositoryOptions = {
     includeInactive: false,
     categoryId: category_id,
@@ -357,6 +417,9 @@ async function listPublicProducts({
   }
   if (category) repositoryOptions.categoryIds = category;
   if (subcategory) repositoryOptions.subcategoryIds = subcategory;
+  if (nested_subcategory) {
+    repositoryOptions.nestedSubcategoryIds = nested_subcategory;
+  }
   if (availability) repositoryOptions.availability = availability;
   if (badges) repositoryOptions.badges = badges;
   if (Number.isFinite(minPrice)) repositoryOptions.minPrice = minPrice;

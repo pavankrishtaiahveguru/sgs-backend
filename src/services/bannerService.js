@@ -226,7 +226,11 @@ async function listVisibleHome() {
 
 async function listVisibleCategory(categoryId) {
   const category = await bannerRepository.getCategory(categoryId);
-  if (!category) throw new AppError("Category not found.", 404);
+  // Inactive categories are hidden from the storefront, so their banners are
+  // too. Admins manage them through the admin endpoints, which don't use this.
+  if (!category || category.active === false) {
+    throw new AppError("Category not found.", 404);
+  }
   return bannerRepository.getVisibleCategory(categoryId);
 }
 

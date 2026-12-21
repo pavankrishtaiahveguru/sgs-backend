@@ -871,7 +871,9 @@ test("public filter facets apply parameterized category and subcategory scope", 
     subcategoryId: "30000000-0000-4000-8000-000000000001",
   });
 
-  assert.equal(statements.length, 5);
+  // price, categories, subcategories, nested subcategories, availability, badges
+  assert.equal(statements.length, 6);
+  assert.ok(statements.some(({ statement }) => /JOIN nested_subcategories ns/.test(statement)));
   for (const { statement, params } of statements) {
     assert.match(statement, /p\.category_id = \$1::UUID/);
     assert.match(statement, /p\.subcategory_id = \$2::UUID/);

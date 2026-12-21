@@ -1,5 +1,10 @@
 const pool = require("../config/database");
+const {
+  publicProductVisibilitySql,
+  availableProductSql,
+} = require("./productRepository");
 
+// Admin view: every product row in the category, active or not.
 const CATEGORY_COLUMNS = `
   c.id,
   c.name,
@@ -12,6 +17,29 @@ const CATEGORY_COLUMNS = `
   c.updated_at,
   COUNT(p.id)::INTEGER AS products_count
 `;
+
+// Storefront view: counts follow the exact visibility and stock rules the
+// public product list uses (active product, active category, active
+// subcategory; stock/variant availability via availableProductSql).
+// Requires the `p` (products) and `s` (subcategories) joins below.
+const PUBLIC_CATEGORY_COLUMNS = `
+  c.id,
+  c.name,
+  c.slug,
+  c.description,
+  c.image,
+  c.display_order,
+  c.active,
+  c.created_at,
+  c.updated_at,
+  (COUNT(p.id) FILTER (WHERE ${publicProductVisibilitySql}))::INTEGER AS products_count,
+  (COUNT(p.id) FILTER (
+    WHERE (${publicProductVisibilitySql}) AND (${availableProductSql})
+  ))::INTEGER AS available_products_count
+`;
+const PUBLIC_PRODUCT_JOINS = `
+     LEFT JOIN products p ON p.category_id = c.id
+     LEFT JOIN subcategories s ON s.id = p.subcategory_id`;
 
 async function getAllCategories() {
   const { rows } = await pool.query(
@@ -26,9 +54,8 @@ async function getAllCategories() {
 
 async function getActiveCategories() {
   const { rows } = await pool.query(
-    `SELECT ${CATEGORY_COLUMNS}
-     FROM categories c
-     LEFT JOIN products p ON p.category_id = c.id
+    `SELECT ${PUBLIC_CATEGORY_COLUMNS}
+     FROM categories c${PUBLIC_PRODUCT_JOINS}
      WHERE c.active = TRUE
      GROUP BY c.id
      ORDER BY c.display_order ASC, c.created_at DESC`,
@@ -38,9 +65,8 @@ async function getActiveCategories() {
 
 async function getCategoryById(id, { activeOnly = false } = {}) {
   const { rows } = await pool.query(
-    `SELECT ${CATEGORY_COLUMNS}
-     FROM categories c
-     LEFT JOIN products p ON p.category_id = c.id
+    `SELECT ${activeOnly ? PUBLIC_CATEGORY_COLUMNS : CATEGORY_COLUMNS}
+     FROM categories c${PUBLIC_PRODUCT_JOINS}
      WHERE c.id = $1 AND ($2::BOOLEAN = FALSE OR c.active = TRUE)
      GROUP BY c.id
      LIMIT 1`,
@@ -51,9 +77,8 @@ async function getCategoryById(id, { activeOnly = false } = {}) {
 
 async function getCategoryBySlug(slug, { activeOnly = false, excludeId = null } = {}) {
   const { rows } = await pool.query(
-    `SELECT ${CATEGORY_COLUMNS}
-     FROM categories c
-     LEFT JOIN products p ON p.category_id = c.id
+    `SELECT ${activeOnly ? PUBLIC_CATEGORY_COLUMNS : CATEGORY_COLUMNS}
+     FROM categories c${PUBLIC_PRODUCT_JOINS}
      WHERE c.slug = $1
        AND ($2::BOOLEAN = FALSE OR c.active = TRUE)
        AND ($3::UUID IS NULL OR c.id <> $3)

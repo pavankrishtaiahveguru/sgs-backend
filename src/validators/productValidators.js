@@ -241,6 +241,9 @@ const publicProductListQuerySchema = z.object({
   subcategory: queryList(
     z.string().uuid("Subcategory ID must be a valid UUID."),
   ),
+  nested_subcategory: queryList(
+    z.string().uuid("Nested subcategory ID must be a valid UUID."),
+  ),
   q: z.string().trim().min(1).max(100).optional(),
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(20),
@@ -267,6 +270,16 @@ const publicProductListQuerySchema = z.object({
     message:
       "Category and subcategory are required when filtering by nested subcategory.",
     path: ["scope_subcategory_id"],
+  },
+).refine(
+  (filters) =>
+    !filters.nested_subcategory?.length ||
+    filters.subcategory?.length ||
+    filters.scope_subcategory_id ||
+    filters.subcategory_id,
+  {
+    message: "Select a subcategory before filtering by nested subcategory.",
+    path: ["nested_subcategory"],
   },
 );
 

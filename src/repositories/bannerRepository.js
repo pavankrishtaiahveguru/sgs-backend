@@ -250,13 +250,25 @@ async function deleteAndReindex(id) {
   }
 }
 
+// Positions are protected by NON-deferrable unique indexes and by CHECK
+// constraints that only allow positions 1-6 (HOME) / 1-4 (CATEGORY), so rows
+// cannot be parked on a spare position and a plain UPDATE fails with 23505 as
+// soon as two banners swap. Instead the rows that actually move are lifted into
+// a transaction-local temp table (every column, same ids, images and active
+// flag) and re-inserted at their new positions. Nothing is visible to other
+// transactions until COMMIT, and the unique indexes are never weakened.
 async function reorder(type, categoryId, items) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // Same lock key as create/update, so reorders and capacity checks serialize.
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [type === "HOME" ? "hero_banners:home" : `hero_banners:category:${categoryId}`],
+    );
     const ids = items.map((item) => item.id);
     const existing = await client.query(
-      `SELECT id FROM hero_banners
+      `SELECT id, position FROM hero_banners
        WHERE type = $1
          AND (($1 = 'HOME' AND category_id IS NULL)
               OR ($1 = 'CATEGORY' AND category_id = $2))
@@ -268,23 +280,30 @@ async function reorder(type, categoryId, items) {
       await client.query("ROLLBACK");
       return null;
     }
-    await client.query(
-      `UPDATE hero_banners AS b
-       SET position = changes.position,
-           display_order = changes.position,
-           updated_at = NOW()
-       FROM UNNEST($1::UUID[], $2::INTEGER[]) AS changes(id, position)
-       WHERE b.id = changes.id
-         AND b.type = $3
-         AND (($3 = 'HOME' AND b.category_id IS NULL)
-              OR ($3 = 'CATEGORY' AND b.category_id = $4))`,
-      [
-        ids,
-        items.map((item) => item.position),
-        type,
-        categoryId,
-      ],
-    );
+    const current = new Map(existing.rows.map((row) => [row.id, row.position]));
+    const moved = items.filter((item) => current.get(item.id) !== item.position);
+    if (moved.length > 0) {
+      await client.query(
+        "CREATE TEMP TABLE banner_reorder_tmp (LIKE hero_banners) ON COMMIT DROP",
+      );
+      await client.query(
+        `WITH lifted AS (
+           DELETE FROM hero_banners WHERE id = ANY($1::UUID[]) RETURNING *
+         )
+         INSERT INTO banner_reorder_tmp SELECT * FROM lifted`,
+        [moved.map((item) => item.id)],
+      );
+      await client.query(
+        `UPDATE banner_reorder_tmp AS t
+         SET position = changes.position,
+             display_order = changes.position,
+             updated_at = NOW()
+         FROM UNNEST($1::UUID[], $2::INTEGER[]) AS changes(id, position)
+         WHERE t.id = changes.id`,
+        [moved.map((item) => item.id), moved.map((item) => item.position)],
+      );
+      await client.query("INSERT INTO hero_banners SELECT * FROM banner_reorder_tmp");
+    }
     await client.query("COMMIT");
     return getAll();
   } catch (error) {
