@@ -6,10 +6,12 @@ const AppError = require("../utils/appError");
 const guestOrderTokenHash = require("../utils/guestOrderTokenHash");
 const orderRepository = require("../repositories/orderRepository");
 const orderTrackingRepository = require("../repositories/orderTrackingRepository");
+const { quoteDtdcServices } = require("./dtdcAdapter");
 const {
-  normalizeWeightToGrams,
-  quoteDtdcServices,
-} = require("./dtdcAdapter");
+  resolveUnitShipping,
+  calculatePackage,
+  chargeableWeight,
+} = require("./packageCalculationService");
 const { quoteDelhivery } = require("./delhiveryQuoteService");
 
 const DELIVERY_SERVICE_CODES = Object.freeze([
@@ -213,7 +215,7 @@ async function resolveAddress(userId, input, client) {
 async function prepareDelhiveryQuote(userId, input) {
   try {
     const address = await resolveAddress(userId, input, pool);
-    let totalWeightGrams = 0;
+    const packageLines = [];
     for (const cartItem of input.items.slice(0, 100)) {
       const product = await orderRepository.getProductForCheckout(
         cartItem.slug,
@@ -222,14 +224,19 @@ async function prepareDelhiveryQuote(userId, input) {
         cartItem.variant_id || null,
         null,
       );
-      const weightGrams = normalizeWeightToGrams(
-        product?.weight,
-        product?.weight_unit,
-        cartItem.quantity,
-      );
-      if (weightGrams === null) return null;
-      totalWeightGrams += weightGrams;
+      if (!product) return null;
+      packageLines.push({
+        name: product.name,
+        quantity: cartItem.quantity,
+        shipping: resolveUnitShipping(product),
+      });
     }
+    const delhiveryWeight = chargeableWeight(
+      calculatePackage(packageLines),
+      "DELHIVERY",
+    );
+    if (!delhiveryWeight.available) return null;
+    const totalWeightGrams = delhiveryWeight.chargeableGrams;
     const result = await quoteDelhivery({
       destinationPincode: address.postal_code,
       totalWeightGrams,
@@ -437,11 +444,11 @@ async function buildQuote(
       }
       rapidoShippingPaise += rapidoLinePricePaise;
     }
-    const shipmentWeightGrams = normalizeWeightToGrams(
-      product.weight,
-      product.weight_unit,
-      cartItem.quantity,
-    );
+    const shippingUnit = resolveUnitShipping(product);
+    const shipmentWeightGrams =
+      shippingUnit.weightGrams === null
+        ? null
+        : shippingUnit.weightGrams * cartItem.quantity;
     if (shipmentWeightGrams === null) missingWeightProducts.push(product.name);
     resolvedItems.push({
       productId: product.id,
@@ -457,6 +464,7 @@ async function buildQuote(
       unitPricePaise,
       lineTotalPaise: unitPricePaise * cartItem.quantity,
       shipmentWeightGrams,
+      shippingUnit,
     });
   }
   if (stockErrors.length > 0) {
@@ -551,11 +559,21 @@ async function buildQuote(
     discountPaise = Math.min(discountPaise, eligibleSubtotalPaise, subtotalPaise);
   }
   const taxPaise = 0;
-  const hasCompleteWeight = resolvedItems.every(
-    (item) => Number.isFinite(item.shipmentWeightGrams),
+  const packageSummary = calculatePackage(
+    resolvedItems.map((item) => ({
+      name: item.name,
+      quantity: item.quantity,
+      shipping: item.shippingUnit,
+    })),
   );
-  const totalWeightGrams = hasCompleteWeight
-    ? resolvedItems.reduce((total, item) => total + item.shipmentWeightGrams, 0)
+  // Packed (actual) weight: items plus any configured packaging weight.
+  const totalWeightGrams = packageSummary.complete
+    ? packageSummary.actualGrams
+    : null;
+  const delhiveryWeight = chargeableWeight(packageSummary, "DELHIVERY");
+  // What Delhivery is asked to price: max(actual, volumetric), rounded.
+  const delhiveryChargeableGrams = delhiveryWeight.available
+    ? delhiveryWeight.chargeableGrams
     : null;
   const dtdcServices = await quoteDtdcServices({
     originPincode: env.dtdcOriginPincode,
@@ -587,12 +605,12 @@ async function buildQuote(
   if (preparedDelhiveryQuote === undefined) {
     delhiveryQuote = await quoteDelhivery({
       destinationPincode: address.postal_code,
-      totalWeightGrams,
+      totalWeightGrams: delhiveryChargeableGrams,
       missingWeightProducts,
     });
   } else if (
     preparedDelhiveryQuote?.destinationPincode === address.postal_code &&
-    preparedDelhiveryQuote.totalWeightGrams === totalWeightGrams
+    preparedDelhiveryQuote.totalWeightGrams === delhiveryChargeableGrams
   ) {
     delhiveryQuote = preparedDelhiveryQuote.result;
   } else {
@@ -679,6 +697,7 @@ async function buildQuote(
     deliveryOptions: quoteDeliveryOptions,
     quoteExpiresAt,
     shipmentWeightGrams: totalWeightGrams,
+    chargeableWeightGrams: delhiveryChargeableGrams,
     dtdcServices,
     subtotalPaise,
     discountPaise,

@@ -122,6 +122,7 @@ async function getProductRelations(id, availableStock = false) {
             p.original_price,
             p.weight,
             p.weight_unit,
+            p.package_length_cm, p.package_width_cm, p.package_height_cm,
             p.rapido_local_delivery_price,
             p.discount,
             p.rating,
@@ -188,6 +189,8 @@ async function getProductChildren(
                 AND rr.expires_at > NOW()
             ), 0)::INTEGER AS reserved_stock, v.size, v.sku,
               v.price, v.original_price,
+              v.weight, v.weight_unit,
+              v.package_length_cm, v.package_width_cm, v.package_height_cm,
               CASE WHEN $2::BOOLEAN THEN GREATEST(
                 v.stock - COALESCE((
                   SELECT SUM(ir.quantity)
@@ -544,6 +547,7 @@ async function getAllProducts(options = {}) {
             p.original_price,
             p.weight,
             p.weight_unit,
+            p.package_length_cm, p.package_width_cm, p.package_height_cm,
             p.rapido_local_delivery_price,
             p.discount,
             p.rating,
@@ -587,6 +591,8 @@ async function getAllProducts(options = {}) {
                 AND rr.expires_at > NOW()
             ), 0)::INTEGER AS reserved_stock,
                         pv.price, pv.original_price,
+                        pv.weight, pv.weight_unit,
+                        pv.package_length_cm, pv.package_width_cm, pv.package_height_cm,
                         ${variantStockSql} AS stock,
                         pv.active,
                         pv.display_order, pv.created_at, pv.updated_at,
@@ -818,6 +824,9 @@ function formatProduct(
         ? null
         : Number(product.weight),
     weight_unit: product.weight_unit ?? null,
+    package_length_cm: toNumberOrNull(product.package_length_cm),
+    package_width_cm: toNumberOrNull(product.package_width_cm),
+    package_height_cm: toNumberOrNull(product.package_height_cm),
     ...(includeAdminFields
       ? {
           rapido_local_delivery_price:
@@ -862,6 +871,10 @@ function formatProduct(
   };
 }
 
+function toNumberOrNull(value) {
+  return value === null || value === undefined ? null : Number(value);
+}
+
 async function createProductWithChildren(fields, images, variants) {
   const client = await pool.connect();
   try {
@@ -871,10 +884,12 @@ async function createProductWithChildren(fields, images, variants) {
          name, slug, sku, description, short_description,
          category_id, subcategory_id, nested_subcategory_id, price, original_price, discount,
          featured, popular, bestseller, is_new, sale, active, stock,
-         weight, weight_unit, rapido_local_delivery_price, badges
+         weight, weight_unit, rapido_local_delivery_price, badges,
+         package_length_cm, package_width_cm, package_height_cm
        )
        VALUES (
-         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,
+         $23,$24,$25
        )
        RETURNING id`,
       [
@@ -886,6 +901,8 @@ async function createProductWithChildren(fields, images, variants) {
         fields.sale, fields.active, fields.stock, fields.weight,
         fields.weight_unit, fields.rapido_local_delivery_price,
         JSON.stringify(fields.badges),
+        fields.package_length_cm ?? null, fields.package_width_cm ?? null,
+        fields.package_height_cm ?? null,
       ],
     );
     const productId = productResult.rows[0].id;
@@ -912,13 +929,17 @@ async function createProductWithChildren(fields, images, variants) {
       const variantResult = await client.query(
         `INSERT INTO product_variants (
            product_id, variant_name, size, sku, price, original_price,
-           stock, active, display_order
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           stock, active, display_order,
+           weight, weight_unit, package_length_cm, package_width_cm, package_height_cm
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          RETURNING id`,
         [
           productId, variant.variant_name, variant.size || null, variant.sku || null,
           variant.price ?? null, variant.original_price ?? null,
           variant.stock, variant.active, index,
+          variant.weight ?? null, variant.weight_unit ?? null,
+          variant.package_length_cm ?? null, variant.package_width_cm ?? null,
+          variant.package_height_cm ?? null,
         ],
       );
       await client.query(
@@ -970,6 +991,9 @@ async function updateProduct(id, fields, variants = undefined, adminId = null) {
     "original_price",
     "weight",
     "weight_unit",
+    "package_length_cm",
+    "package_width_cm",
+    "package_height_cm",
     "rapido_local_delivery_price",
     "sku",
     "stock",
@@ -1036,7 +1060,8 @@ async function updateProduct(id, fields, variants = undefined, adminId = null) {
 
 async function syncProductVariants(client, productId, variants, adminId) {
   const existingResult = await client.query(
-    `SELECT id, stock, original_price
+    `SELECT id, stock, original_price, weight, weight_unit,
+            package_length_cm, package_width_cm, package_height_cm
      FROM product_variants
      WHERE product_id = $1
      FOR NO KEY UPDATE`,
@@ -1085,8 +1110,9 @@ async function syncProductVariants(client, productId, variants, adminId) {
       const result = await client.query(
         `INSERT INTO product_variants (
            product_id, variant_name, size, sku, price, original_price,
-           stock, active, display_order
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           stock, active, display_order,
+           weight, weight_unit, package_length_cm, package_width_cm, package_height_cm
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          RETURNING id`,
         [
           productId,
@@ -1098,6 +1124,11 @@ async function syncProductVariants(client, productId, variants, adminId) {
           variant.stock,
           variant.active,
           variant.display_order ?? index,
+          variant.weight ?? null,
+          variant.weight_unit ?? null,
+          variant.package_length_cm ?? null,
+          variant.package_width_cm ?? null,
+          variant.package_height_cm ?? null,
         ],
       );
       const variantId = result.rows[0].id;
@@ -1122,6 +1153,11 @@ async function syncProductVariants(client, productId, variants, adminId) {
            original_price = $5,
            active = $6,
            display_order = $7,
+           weight = $10,
+           weight_unit = $11,
+           package_length_cm = $12,
+           package_width_cm = $13,
+           package_height_cm = $14,
            updated_at = NOW()
        WHERE product_id = $8 AND id = $9`,
       [
@@ -1136,6 +1172,9 @@ async function syncProductVariants(client, productId, variants, adminId) {
         variantFields.display_order ?? index,
         productId,
         variant.id,
+        // Omitted shipping fields keep their stored values; null clears them.
+        ...["weight", "weight_unit", "package_length_cm", "package_width_cm", "package_height_cm"]
+          .map((column) => variantFields[column] !== undefined ? variantFields[column] : existing[column]),
       ],
     );
     retainedIds.push(variant.id);
@@ -1500,14 +1539,18 @@ async function createVariant(productId, variant) {
     const result = await client.query(
       `INSERT INTO product_variants (
          product_id, variant_name, size, sku, price, original_price,
-         stock, active, display_order
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         stock, active, display_order,
+         weight, weight_unit, package_length_cm, package_width_cm, package_height_cm
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
        RETURNING *`,
       [
         productId, variant.variant_name, variant.size || null,
         variant.sku || null, variant.price ?? null,
         variant.original_price ?? null, variant.stock,
         variant.active, variant.display_order ?? 0,
+        variant.weight ?? null, variant.weight_unit ?? null,
+        variant.package_length_cm ?? null, variant.package_width_cm ?? null,
+        variant.package_height_cm ?? null,
       ],
     );
     await client.query(

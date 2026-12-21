@@ -149,7 +149,14 @@ async function getProductForCheckout(
               ), 0),
               0
             )::INTEGER AS variant_available_stock,
-            v.active AS variant_active
+            v.active AS variant_active,
+            p.package_length_cm AS product_length_cm,
+            p.package_width_cm AS product_width_cm,
+            p.package_height_cm AS product_height_cm,
+            v.weight AS variant_weight, v.weight_unit AS variant_weight_unit,
+            v.package_length_cm AS variant_length_cm,
+            v.package_width_cm AS variant_width_cm,
+            v.package_height_cm AS variant_height_cm
      FROM products p
      LEFT JOIN product_variants v
        ON v.product_id = p.id

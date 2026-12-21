@@ -72,7 +72,7 @@ function installProductUpdateClient(t, { failVariantInsert = false, reserved = 0
       if (statement.startsWith("UPDATE products")) {
         return { rows: [], rowCount: 1 };
       }
-      if (statement.startsWith("SELECT id, stock, original_price FROM product_variants")) {
+      if (statement.startsWith("SELECT id, stock, original_price, weight, weight_unit, package_length_cm, package_width_cm, package_height_cm FROM product_variants")) {
         return {
           rows: [
             { id: variantId, stock: 25, original_price: null },
@@ -213,7 +213,7 @@ test("creates products using the current catalog schema", async (t) => {
   assert.equal(created.name, product.name);
   assert.equal(created.weight, 750);
   assert.equal(created.weight_unit, "g");
-  assert.equal(insertedProductParams.length, 22);
+  assert.equal(insertedProductParams.length, 25);
   assert.equal(insertedProductParams[20], 2.5);
   assert.equal(insertedProductParams[6], null);
   assert.deepEqual(columns, [
@@ -239,6 +239,9 @@ test("creates products using the current catalog schema", async (t) => {
     "weight_unit",
     "rapido_local_delivery_price",
     "badges",
+    "package_length_cm",
+    "package_width_cm",
+    "package_height_cm",
   ]);
 });
 

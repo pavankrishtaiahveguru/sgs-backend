@@ -61,7 +61,33 @@ const rapidoLocalDeliveryPriceSchema = z.preprocess(
   z.union([z.null(), rapidoPriceValueSchema]),
 );
 
+const blankToNull = (value) =>
+  typeof value === "string" && value.trim() === "" ? null : value;
+const optionalDimension = z.preprocess(
+  blankToNull,
+  z.union([z.null(), z.coerce.number().finite().positive().max(300)]).optional(),
+);
+// Package dimensions in centimetres. Completeness (all three or none) is
+// checked in productService so partial edits can be merged with stored values.
+const packageDimensionShape = {
+  package_length_cm: optionalDimension,
+  package_width_cm: optionalDimension,
+  package_height_cm: optionalDimension,
+};
+const variantShippingShape = {
+  weight: z.preprocess(
+    blankToNull,
+    z.union([z.null(), z.coerce.number().finite().positive().max(1000000)]).optional(),
+  ),
+  weight_unit: z.preprocess(
+    blankToNull,
+    z.union([z.null(), z.enum(["g", "kg"])]).optional(),
+  ),
+  ...packageDimensionShape,
+};
+
 const productVariantSchema = z.object({
+  ...variantShippingShape,
   variant_name: z.string().trim().min(1).max(120),
   size: z.string().trim().min(1).max(40),
   sku: z.string().trim().max(100).nullable().optional(),
@@ -81,6 +107,7 @@ const productUpdateVariantSchema = productVariantSchema.extend({
 });
 
 const variantSchema = z.object({
+  ...variantShippingShape,
   id: z.string().uuid().optional(),
   variant_name: z.string().trim().min(1).max(120),
   size: z.string().trim().max(40).optional().nullable(),
@@ -116,6 +143,7 @@ const createProductSchema = z.object({
   original_price: z.coerce.number().positive().optional().nullable(),
   weight: requiredNumber(z.number().positive()),
   weight_unit: z.enum(["g", "kg"]),
+  ...packageDimensionShape,
   rapido_local_delivery_price: rapidoLocalDeliveryPriceSchema
     .optional()
     .default(null),
@@ -148,6 +176,7 @@ const updateProductSchema = z.object({
   original_price: z.coerce.number().positive().optional().nullable(),
   weight: requiredNumber(z.number().positive()).optional(),
   weight_unit: z.enum(["g", "kg"]).optional(),
+  ...packageDimensionShape,
   rapido_local_delivery_price: rapidoLocalDeliveryPriceSchema.optional(),
   sku: productSkuSchema.optional(),
   stock: z.coerce.number().int().min(0).optional(),

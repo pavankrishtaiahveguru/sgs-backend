@@ -88,6 +88,14 @@ const env = {
   dtdcOriginAddressLine1: process.env.DTDC_ORIGIN_ADDRESS_LINE_1,
   dtdcOriginAddressLine2: process.env.DTDC_ORIGIN_ADDRESS_LINE_2,
   dtdcOriginPincode: process.env.DTDC_ORIGIN_PINCODE,
+  // Package calculation. All optional: unset packaging weight is 0, unset
+  // divisors mean volumetric weight is not applied for that courier, and unset
+  // rounding rounds up to the next whole gram.
+  shippingPackagingWeightGrams: process.env.SHIPPING_PACKAGING_WEIGHT_GRAMS,
+  delhiveryVolumetricDivisor: process.env.DELHIVERY_VOLUMETRIC_DIVISOR,
+  delhiveryWeightRoundingGrams: process.env.DELHIVERY_WEIGHT_ROUNDING_GRAMS,
+  dtdcVolumetricDivisor: process.env.DTDC_VOLUMETRIC_DIVISOR,
+  dtdcWeightRoundingGrams: process.env.DTDC_WEIGHT_ROUNDING_GRAMS,
   dtdcOriginCity: process.env.DTDC_ORIGIN_CITY,
   dtdcOriginState: process.env.DTDC_ORIGIN_STATE,
   dtdcReturnName: process.env.DTDC_RETURN_NAME,

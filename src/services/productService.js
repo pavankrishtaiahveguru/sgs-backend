@@ -165,6 +165,40 @@ function validateProductWeight(weight, weightUnit) {
   }
 }
 
+const DIMENSION_FIELDS = ["package_length_cm", "package_width_cm", "package_height_cm"];
+
+// Package dimensions are all-or-none, and a variant's weight needs its unit.
+// `prefix` locates the entity in the request, e.g. "variants.2.".
+function validateShippingInfo(entity, prefix = "") {
+  const errors = [];
+  const present = DIMENSION_FIELDS.filter(
+    (field) => entity[field] !== null && entity[field] !== undefined,
+  );
+  if (present.length > 0 && present.length < DIMENSION_FIELDS.length) {
+    for (const field of DIMENSION_FIELDS) {
+      if (entity[field] === null || entity[field] === undefined) {
+        errors.push({
+          field: `${prefix}${field}`,
+          message: "Enter length, width and height together, or leave all three blank.",
+        });
+      }
+    }
+  }
+  if (prefix) {
+    const hasWeight = entity.weight !== null && entity.weight !== undefined;
+    const hasUnit = entity.weight_unit !== null && entity.weight_unit !== undefined;
+    if (hasWeight !== hasUnit) {
+      errors.push({
+        field: `${prefix}${hasWeight ? "weight_unit" : "weight"}`,
+        message: "Enter the shipping weight and its unit together, or leave both blank.",
+      });
+    }
+  }
+  if (errors.length) {
+    throw new AppError("Shipping information is incomplete.", 400, errors);
+  }
+}
+
 function validateBadges(badges = []) {
   if (!Array.isArray(badges)) {
     throw new AppError("Badges must be an array.", 400);
@@ -472,6 +506,10 @@ async function createProduct(data) {
   );
   validatePricing(data.price, data.original_price);
   validateProductWeight(data.weight, data.weight_unit);
+  validateShippingInfo(data);
+  data.variants.forEach((variant, index) =>
+    validateShippingInfo(variant, `variants.${index}.`),
+  );
   validateVariants(data.variants);
 
   const badgeFields = getProductBadgeFields(data);
@@ -507,6 +545,9 @@ async function createProduct(data) {
     original_price: data.original_price ?? null,
     weight: data.weight,
     weight_unit: data.weight_unit,
+    package_length_cm: data.package_length_cm ?? null,
+    package_width_cm: data.package_width_cm ?? null,
+    package_height_cm: data.package_height_cm ?? null,
     rapido_local_delivery_price: data.rapido_local_delivery_price ?? null,
     discount:
       data.original_price && data.original_price > data.price
@@ -566,7 +607,20 @@ async function updateProduct(id, data, adminId = null) {
     validateProductWeight(weight, weightUnit);
   }
 
-  if (data.variants !== undefined) validateVariants(data.variants, true);
+  validateShippingInfo(
+    Object.fromEntries(
+      DIMENSION_FIELDS.map((field) => [
+        field,
+        data[field] !== undefined ? data[field] : existing[field],
+      ]),
+    ),
+  );
+  if (data.variants !== undefined) {
+    data.variants.forEach((variant, index) =>
+      validateShippingInfo(variant, `variants.${index}.`),
+    );
+    validateVariants(data.variants, true);
+  }
 
   const fields = {};
   const shouldUpdateSlug = data.slug !== undefined || data.name !== undefined;
@@ -599,6 +653,7 @@ async function updateProduct(id, data, adminId = null) {
     "original_price",
     "weight",
     "weight_unit",
+    ...DIMENSION_FIELDS,
     "rapido_local_delivery_price",
     "sku",
     "stock",
@@ -777,6 +832,7 @@ async function createVariant(productId, variant) {
     throw new AppError("Product not found.", 404);
   }
   await requireUniqueVariantSku(variant.sku);
+  validateShippingInfo(variant, "variant.");
   return productRepository.createVariant(productId, variant);
 }
 
@@ -789,6 +845,15 @@ async function updateVariant(productId, variantId, data) {
   if (data.sku !== undefined) {
     await requireUniqueVariantSku(data.sku, variantId);
   }
+  validateShippingInfo(
+    Object.fromEntries(
+      ["weight", "weight_unit", ...DIMENSION_FIELDS].map((field) => [
+        field,
+        data[field] !== undefined ? data[field] : existing[field],
+      ]),
+    ),
+    "variant.",
+  );
   const updated = await productRepository.updateVariant(productId, variantId, data);
   if (!updated) throw new AppError("Product variant not found.", 404);
   return updated;
