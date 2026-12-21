@@ -241,6 +241,9 @@ function createDtdcClient({
       );
       authError.authenticationFailure =
         response.status === 401 || response.status === 403;
+      // The HTTP status lets callers tell a definite rejection (4xx: DTDC did
+      // not process the request) from an unknown outcome (5xx).
+      authError.httpStatus = response.status;
       throw authError;
     }
     await writeDiagnostic({

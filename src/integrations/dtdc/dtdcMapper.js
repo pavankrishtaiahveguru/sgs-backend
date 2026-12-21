@@ -44,7 +44,12 @@ function normalizeBookingResponse(response) {
   if (!response || typeof response !== "object") {
     return { status: "FAILED", consignments: [], raw: response };
   }
-  const payload = response.data && typeof response.data === "object" ? response.data : response;
+  // DTDC's body is {status, data: [consignments]}: `data` is the list itself,
+  // not a wrapper object. Only a plain-object `data` is treated as a wrapper.
+  const payload =
+    response.data && typeof response.data === "object" && !Array.isArray(response.data)
+      ? response.data
+      : response;
   const candidates = [
     payload.consignments,
     payload.data,
@@ -67,11 +72,15 @@ function normalizeBookingResponse(response) {
       customer_reference_number:
         item.customer_reference_number || item.customerReferenceNumber || null,
       pieces: item.pieces || null,
+      // DTDC returns the consignment (AWB) number as `reference_number`; the
+      // label, cancel and tracking APIs all take that same value.
       awb:
         item.awb ||
         item.AWBNo ||
         item.consignment_number ||
         item.consignmentNumber ||
+        item.reference_number ||
+        item.referenceNumber ||
         null,
       barCodeData: item.barCodeData || null,
       raw: item,
@@ -182,7 +191,7 @@ function normalizeTrackingMode(mode, identifier) {
   return { trkType: normalizedMode, strcnno: normalizedIdentifier };
 }
 
-function classifyCancellationResponse(response) {
+function classifyCancellationResponse(response, expectedAwb = null) {
   if (!response || typeof response !== "object") {
     return {
       outcome: "UNKNOWN",
@@ -191,7 +200,7 @@ function classifyCancellationResponse(response) {
   }
 
   const data =
-    response.data && typeof response.data === "object"
+    response.data && typeof response.data === "object" && !Array.isArray(response.data)
       ? response.data
       : response;
   if (typeof data.success !== "boolean") {
@@ -209,6 +218,16 @@ function classifyCancellationResponse(response) {
       entries.every((entry) => entry?.success === true);
     const anySucceeded = entries.some((entry) => entry?.success === true);
     if (data.success === true && allSucceeded) {
+      const confirmed = String(
+        entries[0].reference_number || entries[0].referenceNumber || "",
+      ).trim();
+      // The confirmation must be for the AWB we asked about.
+      if (expectedAwb && confirmed && confirmed !== String(expectedAwb).trim()) {
+        return {
+          outcome: "UNKNOWN",
+          reason: "DTDC confirmed a different consignment than the one requested.",
+        };
+      }
       return { outcome: "CANCELLED", reason: null };
     }
     if (data.success !== true && anySucceeded) {
@@ -236,6 +255,83 @@ function classifyCancellationResponse(response) {
   };
 }
 
+// DTDC sends dates as DDMMYYYY and times as HHMM (or HH:MM[:SS]) in Indian
+// Standard Time. ISO dates are also accepted. Returns null, never a guess.
+const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+function parseDtdcTimestamp(dateValue, timeValue = "") {
+  const date = String(dateValue ?? "").trim();
+  const time = String(timeValue ?? "").trim();
+  if (!date) return null;
+  let year;
+  let month;
+  let day;
+  let match = /^(\d{2})(\d{2})(\d{4})$/.exec(date);
+  if (match) {
+    [, day, month, year] = match;
+  } else if ((match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date))) {
+    [, year, month, day] = match;
+  } else {
+    return null;
+  }
+  let hours = 0;
+  let minutes = 0;
+  let seconds = 0;
+  if (time) {
+    const t = /^(\d{2}):?(\d{2})(?::?(\d{2}))?$/.exec(time);
+    if (!t) return null;
+    hours = Number(t[1]);
+    minutes = Number(t[2]);
+    seconds = Number(t[3] || 0);
+  }
+  const y = Number(year);
+  const mo = Number(month);
+  const d = Number(day);
+  if (
+    mo < 1 || mo > 12 || d < 1 || d > 31 ||
+    hours > 23 || minutes > 59 || seconds > 59
+  ) {
+    return null;
+  }
+  const utc = Date.UTC(y, mo - 1, d, hours, minutes, seconds);
+  const result = new Date(utc - IST_OFFSET_MS);
+  // Reject rolled-over dates such as 31 February.
+  const check = new Date(utc);
+  if (check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
+  return Number.isNaN(result.getTime()) ? null : result;
+}
+
+// Only scan codes that appear in DTDC's tracking documentation are mapped by
+// code. Everything else falls back to the action text, matched on whole
+// phrases so that "Not Delivered" and "Out For Delivery" are never mistaken
+// for "Delivered".
+const CODE_STATUS = Object.freeze({
+  BKD: { status: "SHIPPED" },
+  PCUP: { status: "SHIPPED" },
+  OUTDLV: { status: "OUT_FOR_DELIVERY" },
+  DLV: { status: "DELIVERED" },
+  NONDLV: { exception: true },
+  PCNO: { exception: true },
+  PCAW: {},
+  PCSC: {},
+  PCRA: {},
+});
+
+function classifyTrackingText(text) {
+  const upper = String(text || "").toUpperCase();
+  if (/\b(NOT|NON|UN)[\s-]*DELIVER/.test(upper) || /UNDELIVER/.test(upper)) {
+    return { exception: true };
+  }
+  if (/\bRTO\b|RETURN|HELD\s*UP|HELDUP|\bHOLD\b|ATTEMPT/.test(upper)) {
+    return { exception: true };
+  }
+  if (/OUT\s*FOR\s*DELIVERY/.test(upper)) return { status: "OUT_FOR_DELIVERY" };
+  if (/\bDELIVERED\b/.test(upper)) return { status: "DELIVERED" };
+  if (/\b(BOOKED|PICKED\s*UP|MANIFEST|DISPATCHED|RECEIVED|IN\s*TRANSIT|SHIPPED)\b/.test(upper)) {
+    return { status: "SHIPPED" };
+  }
+  return {};
+}
+
 function mapTrackingEvent(detail, trackHeader = null) {
   if (!detail || typeof detail !== "object") return null;
   const action = String(detail.strAction || detail.action || "").trim();
@@ -245,18 +341,16 @@ function mapTrackingEvent(detail, trackHeader = null) {
   const date = String(detail.strActionDate || detail.actionDate || "").trim();
   const time = String(detail.strActionTime || detail.actionTime || "").trim();
   const timestamp = date
-    ? new Date(`${date}${time ? ` ${time}` : ""}`)
-    : new Date(trackHeader?.strStatusTransOn || 0);
-  if (Number.isNaN(timestamp.getTime())) return null;
-  const upper = `${statusText} ${code}`.toUpperCase();
-  let normalizedStatus = null;
-  let isException = false;
-  if (/\bDELIVER|DELIVERED\b/.test(upper)) normalizedStatus = "DELIVERED";
-  else if (/OUT\s*FOR|DISPATCHED|ON\s*WAY/.test(upper)) normalizedStatus = "OUT_FOR_DELIVERY";
-  else if (/MANIFEST|PICK|SHIPPED|IN\s*TRANSIT|BOOKED/.test(upper)) normalizedStatus = "SHIPPED";
-  else if (/ATTEMPT|HELD|HOLD|RTO|NOT\s*DELIVER|UNDELIVER/.test(upper)) {
-    isException = true;
-  }
+    ? parseDtdcTimestamp(date, time)
+    : parseDtdcTimestamp(
+        trackHeader?.strStatusTransOn,
+        trackHeader?.strStatusTransTime,
+      );
+  if (!timestamp) return null;
+  const known = CODE_STATUS[code.toUpperCase()];
+  const classified = known || classifyTrackingText(`${statusText} ${code}`);
+  const normalizedStatus = classified.status || null;
+  const isException = classified.exception === true;
   const raw = detail;
   const fingerprint = crypto
     .createHash("sha256")
@@ -266,7 +360,7 @@ function mapTrackingEvent(detail, trackHeader = null) {
       action,
       date,
       time,
-      remarks: detail.strRemarks || detail.remarks || null,
+      remarks: detail.strRemarks || detail.sTrRemarks || detail.remarks || null,
     }))
     .digest("hex");
   return {
@@ -277,11 +371,39 @@ function mapTrackingEvent(detail, trackHeader = null) {
     normalizedStatus,
     isException,
     customerMessage:
-      String(detail.strRemarks || detail.remarks || "").trim() ||
+      String(detail.strRemarks || detail.sTrRemarks || detail.remarks || "").trim() ||
       statusText,
     fingerprint,
     rawPayload: raw,
   };
+}
+
+// A tracking HTTP 200 is not enough: DTDC reports "no data" and failures in
+// the body (statusFlag false / status FAILED / errorDetails).
+function classifyTrackingResponse(normalized) {
+  if (!normalized || typeof normalized !== "object") {
+    return { ok: false, reason: "DTDC returned an invalid tracking response.", notFound: false };
+  }
+  const flag = normalized.statusFlag;
+  const flagTrue = flag === true || String(flag).toLowerCase() === "true";
+  const statusSuccess = /^success$/i.test(String(normalized.status || "").trim());
+  if (!flagTrue || !statusSuccess) {
+    const errors = Array.isArray(normalized.errorDetails) ? normalized.errorDetails : [];
+    const message = errors
+      .map((entry) => String(entry?.value || ""))
+      .find((value) => /NO DATA FOUND/i.test(value));
+    return {
+      ok: false,
+      notFound: Boolean(message),
+      reason: message
+        ? "DTDC has no tracking data for this shipment yet."
+        : "DTDC did not confirm the tracking request.",
+    };
+  }
+  if (!normalized.trackHeader || typeof normalized.trackHeader !== "object") {
+    return { ok: false, notFound: false, reason: "DTDC tracking response has no shipment details." };
+  }
+  return { ok: true, notFound: false, reason: null };
 }
 
 module.exports = {
@@ -290,6 +412,8 @@ module.exports = {
   normalizeBookingResponse,
   normalizeTrackingResponse,
   mapTrackingEvent,
+  parseDtdcTimestamp,
+  classifyTrackingResponse,
   classifyBookingResponse,
   classifyCancellationResponse,
   canAttemptDtdcBooking,

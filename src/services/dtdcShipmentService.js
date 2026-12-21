@@ -12,7 +12,10 @@ const {
   getDtdcConfig,
   assertBookingConfigured,
   assertTrackingConfigured,
+  assertLabelConfigured,
+  assertCancellationConfigured,
   getDtdcStatus,
+  getTrackingRequestPath,
 } = require("../integrations/dtdc/dtdcConfig");
 const {
   normalizePincode,
@@ -20,6 +23,8 @@ const {
   normalizeBookingResponse,
   normalizeTrackingResponse,
   mapTrackingEvent,
+  parseDtdcTimestamp,
+  classifyTrackingResponse,
   classifyBookingResponse,
   classifyCancellationResponse,
   canAttemptDtdcBooking,
@@ -33,9 +38,12 @@ function makeClient() {
   return createDtdcClient({ diagnosticsWriter: recordOperation });
 }
 
+// DTDC's documented examples use plain 10-digit mobile numbers, so a +91/91
+// prefix is stripped.
 function validatePhone(value) {
   const phone = String(value || "").replace(/[^\d+]/g, "");
-  return /^(?:\+?91)?[6-9]\d{9}$/.test(phone) ? phone : null;
+  const match = /^(?:\+?91)?([6-9]\d{9})$/.exec(phone);
+  return match ? match[1] : null;
 }
 
 function validateDimensions(input) {
@@ -242,7 +250,7 @@ function buildBookingPayload(order, dimensions) {
       `${item.product_name}${item.variant_name ? ` (${item.variant_name})` : ""} x${item.quantity}`,
     )
     .join(", ")
-    .slice(0, 1000);
+    .slice(0, 250); // DTDC: description max 250 characters
   const quantity = (order.items || []).reduce(
     (total, item) => total + Number(item.quantity || 0),
     0,
@@ -269,7 +277,7 @@ function buildBookingPayload(order, dimensions) {
     origin_details: {
       name: config.origin.name,
       phone: validatePhone(config.origin.phone),
-      alternate_phone: validatePhone(config.origin.alternate_phone),
+      alternate_phone: validatePhone(config.origin.alternate_phone) || undefined,
       email: config.origin.email || undefined,
       address_line_1: config.origin.address_line_1,
       address_line_2: config.origin.address_line_2 || undefined,
@@ -321,12 +329,17 @@ async function createShipment(orderId, adminInput = {}) {
   assertBookingConfigured(config);
   const dimensions = validateDimensions(adminInput);
   const order = await getShipmentOrder(orderId);
-  const serviceability = await checkPincode(orderId);
-  if (!serviceability.serviceable) {
-    throw new AppError(
-      serviceability.reason || "DTDC is not serviceable for this destination.",
-      409,
-    );
+  // The pincode API is separate from the booking API and is not covered by the
+  // documented api-key services. When it is not configured, DTDC itself rejects
+  // an unserviceable destination (per-consignment success=false).
+  if (config.pincodeApiBaseUrl) {
+    const serviceability = await checkPincode(orderId);
+    if (!serviceability.serviceable) {
+      throw new AppError(
+        serviceability.reason || "DTDC is not serviceable for this destination.",
+        409,
+      );
+    }
   }
   const payload = buildBookingPayload(order, dimensions);
   const fingerprint = require("node:crypto")
@@ -358,6 +371,9 @@ async function createShipment(orderId, adminInput = {}) {
     config.orderApiBaseUrl,
     "api/customer/integration/consignment/softdata",
   );
+  // Set as soon as DTDC confirms a consignment, so a failure while saving it
+  // locally can never lose the AWB.
+  let confirmedAwb = null;
   try {
     const response = await client.request({
       operationName: "SHIPMENT_BOOKING",
@@ -411,6 +427,7 @@ async function createShipment(orderId, adminInput = {}) {
       throw new AppError(classification.reason, 502);
     }
     const consignment = normalized.consignments[0];
+    confirmedAwb = consignment.awb;
     await pool.query(
       `UPDATE order_shipments
        SET creation_status = 'CREATED',
@@ -432,7 +449,7 @@ async function createShipment(orderId, adminInput = {}) {
       [
         reserved.id,
         order.shipping_service,
-        order.shipping_service_name,
+        order.shipping_service_name || "DTDC",
         consignment.reference_number,
         consignment.awb,
         consignment.chargeable_weight === null
@@ -454,6 +471,29 @@ async function createShipment(orderId, adminInput = {}) {
       chargeable_weight: consignment.chargeable_weight,
     };
   } catch (error) {
+    if (confirmedAwb) {
+      // DTDC created the consignment but saving it failed. Keep the AWB so an
+      // admin can reconcile; never leave the row IN_PROGRESS or allow a rebook.
+      await pool.query(
+        `UPDATE order_shipments
+         SET creation_status = 'UNKNOWN',
+             last_error = $2,
+             response_metadata = jsonb_set(
+               COALESCE(response_metadata, '{}'::JSONB),
+               '{confirmed_by_dtdc}',
+               $3::JSONB,
+               true
+             ),
+             updated_at = NOW()
+         WHERE id = $1 AND creation_status = 'IN_PROGRESS'`,
+        [
+          reserved.id,
+          "DTDC confirmed the booking but it could not be saved. Reconcile with the AWB.",
+          JSON.stringify({ awb: confirmedAwb }),
+        ],
+      ).catch(() => {});
+      throw error;
+    }
     if (
       error instanceof AppError &&
       error.statusCode === 409 &&
@@ -465,6 +505,24 @@ async function createShipment(orderId, adminInput = {}) {
          WHERE id = $1 AND creation_status = 'IN_PROGRESS'`,
         [reserved.id, error.message],
       );
+    } else if (
+      error instanceof AppError &&
+      error.httpStatus >= 400 &&
+      error.httpStatus < 500
+    ) {
+      // DTDC answered 4xx (bad key / invalid request): it did not create a
+      // consignment, so the booking can be corrected and retried safely.
+      const message =
+        error.authenticationFailure
+          ? "DTDC rejected the API key. Check DTDC_API_KEY."
+          : `DTDC rejected the booking request: ${error.message}`;
+      await pool.query(
+        `UPDATE order_shipments
+         SET creation_status = 'FAILED', last_error = $2, updated_at = NOW()
+         WHERE id = $1 AND creation_status = 'IN_PROGRESS'`,
+        [reserved.id, message.slice(0, 500)],
+      );
+      throw new AppError(message, error.authenticationFailure ? 502 : 409);
     } else if (
       error instanceof AppError &&
       (error.providerOutcomeUnknown || [502, 504].includes(error.statusCode))
@@ -486,9 +544,7 @@ function weightGramsToKg(weightGrams) {
 
 async function getLabel(orderId) {
   const config = getDtdcConfig();
-  if (!config.labelApiBaseUrl || !config.apiKey) {
-    throw new AppError("DTDC label integration is not configured.", 503);
-  }
+  assertLabelConfigured(config);
   const order = await getShipmentOrder(orderId);
   const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
   if (!shipment || shipment.provider !== "DTDC" || !shipment.shipment_reference) {
@@ -521,20 +577,31 @@ async function getLabel(orderId) {
     },
   });
   let pdfBuffer = response.buffer;
-  if (config.labelFormat !== "pdf") {
-    if (!response.data) throw new AppError("DTDC returned no Base64 label.", 502);
-    const base64 = response.data.base64 || response.data.data || null;
-    if (typeof base64 !== "string") {
-      throw new AppError("DTDC returned an unsupported label response.", 502);
+  // The documented Base64 response is {"referenceNumber": "...", "label": "..."}.
+  const encoded =
+    response.data && typeof response.data === "object"
+      ? [response.data.label, response.data.base64, response.data.data].find(
+          (value) => typeof value === "string" && value.length > 0,
+        )
+      : null;
+  if (config.labelFormat === "base64" || encoded) {
+    if (!encoded) {
+      throw new AppError("DTDC returned no Base64 label.", 502);
     }
-    pdfBuffer = Buffer.from(base64, "base64");
-  } else if (
-    response.data &&
-    typeof response.data.base64 === "string"
-  ) {
-    pdfBuffer = Buffer.from(response.data.base64, "base64");
+    if (
+      response.data.referenceNumber &&
+      String(response.data.referenceNumber).trim() !==
+        String(shipment.shipment_reference).trim()
+    ) {
+      throw new AppError("DTDC returned a label for a different shipment.", 502);
+    }
+    pdfBuffer = Buffer.from(encoded, "base64");
   }
-  if (pdfBuffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+  if (
+    !pdfBuffer ||
+    pdfBuffer.length < 100 ||
+    pdfBuffer.subarray(0, 4).toString("ascii") !== "%PDF"
+  ) {
     throw new AppError("DTDC returned an invalid PDF shipping label.", 502);
   }
   await fs.mkdir(path.join(env.uploadDir, "dtdc", shipment.id), { recursive: true });
@@ -582,7 +649,7 @@ async function refreshTracking(orderId, input = {}) {
   });
   const url = client.apiUrl(
     config.trackingApiBaseUrl,
-    "dtdc-tracking-api/dtdc-api/rest/JSONCnTrk/getTrackDetails",
+    getTrackingRequestPath(config),
   );
   let response;
   try {
@@ -629,6 +696,12 @@ async function refreshTracking(orderId, input = {}) {
     });
   }
   const normalized = normalizeTrackingResponse(response.data);
+  const trackingResult = classifyTrackingResponse(normalized);
+  if (!trackingResult.ok) {
+    // HTTP 200 with statusFlag false / FAILED / NO DATA FOUND: nothing is
+    // written and the order is not advanced.
+    throw new AppError(trackingResult.reason, trackingResult.notFound ? 404 : 502);
+  }
   const trackedAwb =
     mode === "cnno"
       ? trackingIdentifier
@@ -644,9 +717,10 @@ async function refreshTracking(orderId, input = {}) {
       statusType: normalized.statusFlag || null,
       status: normalized.trackHeader?.strStatus || normalized.status || null,
       location: normalized.trackHeader?.strDestination || null,
-      eventTimestamp: normalized.trackHeader?.strStatusTransOn
-        ? new Date(normalized.trackHeader.strStatusTransOn)
-        : null,
+      eventTimestamp: parseDtdcTimestamp(
+        normalized.trackHeader?.strStatusTransOn,
+        normalized.trackHeader?.strStatusTransTime,
+      ),
       exceptionMessage: normalized.errorDetails
         ? JSON.stringify(normalized.errorDetails)
         : null,
@@ -754,7 +828,7 @@ async function reconcileUnknownBooking(orderId, adminId, input = {}) {
   });
   const url = client.apiUrl(
     config.trackingApiBaseUrl,
-    "dtdc-tracking-api/dtdc-api/rest/JSONCnTrk/getTrackDetails",
+    getTrackingRequestPath(config),
   );
   let response;
   try {
@@ -857,15 +931,16 @@ async function reconcileUnknownBooking(orderId, adminId, input = {}) {
 
 async function cancelShipment(orderId, adminId, reason) {
   const config = getDtdcConfig();
-  if (!config.cancellationApiBaseUrl || !config.apiKey) {
-    throw new AppError("DTDC cancellation is not configured.", 503);
-  }
+  assertCancellationConfigured(config);
   const order = await getShipmentOrder(orderId);
   const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId);
   if (!shipment || shipment.provider !== "DTDC") {
     throw new AppError("This order does not have a DTDC shipment.", 409);
   }
   if (!shipment.awb) throw new AppError("The DTDC AWB is missing.", 400);
+  if (shipment.creation_status !== "CREATED") {
+    throw new AppError("Only a booked DTDC shipment can be cancelled.", 409);
+  }
   if (["DELIVERED", "CANCELLED", "RETURNED"].includes(order.shipping_status)) {
     throw new AppError("This shipment is not eligible for cancellation.", 409);
   }
@@ -908,6 +983,23 @@ async function cancelShipment(orderId, adminId, reason) {
       },
     });
   } catch (error) {
+    if (error.httpStatus >= 400 && error.httpStatus < 500) {
+      // DTDC rejected the request outright (bad key / invalid request): the
+      // consignment was not cancelled, so release the reservation and keep
+      // the shipment cancellable.
+      await pool.query(
+        `UPDATE order_shipments
+         SET cancellation_status = $2, updated_at = NOW()
+         WHERE id = $1 AND cancellation_status = 'REQUESTED'`,
+        [shipment.id, shipment.cancellation_status || "NOT_REQUESTED"],
+      );
+      throw new AppError(
+        error.authenticationFailure
+          ? "DTDC rejected the API key. Check DTDC_API_KEY."
+          : `DTDC rejected the cancellation request: ${error.message}`,
+        error.authenticationFailure ? 502 : 409,
+      );
+    }
     await pool.query(
       `UPDATE order_shipments
        SET cancellation_status = 'UNKNOWN',
@@ -934,11 +1026,11 @@ async function cancelShipment(orderId, adminId, reason) {
     );
   }
   const data = response.data?.data ?? response.data;
-  const classification = classifyCancellationResponse(data);
+  const classification = classifyCancellationResponse(data, shipment.awb);
   await pool.query(
     `UPDATE order_shipments
-     SET cancellation_status = $2,
-         cancelled_at = CASE WHEN $2 = 'CANCELLED' THEN NOW() ELSE cancelled_at END,
+     SET cancellation_status = $2::text,
+         cancelled_at = CASE WHEN $2::text = 'CANCELLED' THEN NOW() ELSE cancelled_at END,
          response_metadata = jsonb_set(
            COALESCE(response_metadata, '{}'::JSONB),
            '{cancellation}',
@@ -1010,8 +1102,8 @@ async function reconcileUnknownCancellation(orderId, adminId, input = {}) {
   if (input.confirmed_not_cancelled === true) nextStatus = "REJECTED";
   await pool.query(
     `UPDATE order_shipments
-     SET cancellation_status = $2,
-         cancelled_at = CASE WHEN $2 = 'CANCELLED' THEN NOW() ELSE cancelled_at END,
+     SET cancellation_status = $2::text,
+         cancelled_at = CASE WHEN $2::text = 'CANCELLED' THEN NOW() ELSE cancelled_at END,
          response_metadata = jsonb_set(
            COALESCE(response_metadata, '{}'::JSONB),
            '{cancellation_reconciliation}',

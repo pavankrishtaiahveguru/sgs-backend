@@ -223,7 +223,7 @@ function registerTests() {
       dtdcTrackingToken: "fake-token",
     });
     globalThis.fetch = async () =>
-      new Response(JSON.stringify({ trackHeader: {}, trackDetails }), {
+      new Response(JSON.stringify({ statusFlag: true, status: "SUCCESS", trackHeader: {}, trackDetails }), {
         headers: { "content-type": "application/json" },
       });
     fx.userId = (await one(

@@ -145,20 +145,30 @@ test("classifies explicit booking rejection as FAILED", () => {
   assert.equal(classification.outcome, "FAILED");
 });
 
-test("missing AWB and barcode-only booking responses do not become booked", () => {
-  const missingAwb = classifyBookingResponse({
-    success: true,
-    consignments: [{ success: true, reference_number: "REF-1" }],
+test("DTDC's reference_number is the AWB; responses without it do not become booked", () => {
+  // Documented response: the consignment number is `reference_number`.
+  const documented = classifyBookingResponse({
+    status: "OK",
+    data: [{
+      success: true,
+      reference_number: "100008518801",
+      customer_reference_number: "#100001",
+      pieces: [{ reference_number: "100008518801001", product_code: "" }],
+      barCodeData: "",
+    }],
   });
-  assert.equal(missingAwb.outcome, "UNKNOWN");
+  assert.equal(documented.outcome, "BOOKED");
+  assert.equal(documented.normalized.consignments[0].awb, "100008518801");
+
+  const missingReference = classifyBookingResponse({
+    success: true,
+    consignments: [{ success: true }],
+  });
+  assert.equal(missingReference.outcome, "UNKNOWN");
 
   const barcodeOnly = classifyBookingResponse({
     success: true,
-    consignments: [{
-      success: true,
-      reference_number: "REF-1",
-      barCodeData: "123456789",
-    }],
+    consignments: [{ success: true, barCodeData: "123456789" }],
   });
   assert.equal(barcodeOnly.outcome, "UNKNOWN");
   assert.equal(barcodeOnly.normalized.consignments[0].awb, null);

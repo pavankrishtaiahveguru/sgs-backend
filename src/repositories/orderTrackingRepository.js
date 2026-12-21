@@ -92,7 +92,8 @@ async function getShipmentOrder(orderId) {
   const { rows } = await pool.query(
     `SELECT o.id, o.order_number, o.payment_status, o.shipping_status,
             o.total_amount, o.package_weight_grams, o.shipping_address,
-            o.shipping_carrier, o.shipping_service, o.delivery_method,
+            o.shipping_carrier, o.shipping_service, o.shipping_service_name,
+            o.delivery_method,
             COALESCE(
               o.payment_method,
               (
