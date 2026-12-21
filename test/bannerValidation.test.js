@@ -35,6 +35,14 @@ test("validates homepage and category banner types", () => {
       category_id: categoryId,
       position: 4,
     }).success,
+    true,
+  );
+  assert.equal(
+    createBannerSchema.safeParse({
+      type: "CATEGORY",
+      category_id: categoryId,
+      position: 5,
+    }).success,
     false,
   );
 });

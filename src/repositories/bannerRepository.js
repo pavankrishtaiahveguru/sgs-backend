@@ -1,4 +1,31 @@
 const pool = require("../config/database");
+const AppError = require("../utils/appError");
+
+// Serialises every capacity-changing write for one category (insert, or a
+// banner moving into it) for the duration of the surrounding transaction.
+async function lockCategoryBanners(client, categoryId) {
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    [`hero_banners:category:${categoryId}`],
+  );
+}
+
+async function assertCategoryCapacity(client, categoryId, max, excludeId = null) {
+  const { rows } = await client.query(
+    `SELECT COUNT(*)::INTEGER AS count
+     FROM hero_banners
+     WHERE type = 'CATEGORY'
+       AND category_id = $1
+       AND ($2::UUID IS NULL OR id <> $2)`,
+    [categoryId, excludeId],
+  );
+  if (rows[0].count >= max) {
+    throw new AppError(
+      `Maximum ${max} banners are allowed for this category.`,
+      409,
+    );
+  }
+}
 
 function formatBanner(row) {
   return {
@@ -73,8 +100,8 @@ async function positionExists(type, categoryId, position, excludeId = null) {
   return Boolean(rows[0]);
 }
 
-async function createBanner(fields) {
-  const { rows } = await pool.query(
+async function insertBanner(runner, fields) {
+  const { rows } = await runner.query(
     `INSERT INTO hero_banners (
        eyebrow, title, highlight, description, desktop_image, mobile_image,
        alt_text, type, category_id,
@@ -96,12 +123,64 @@ async function createBanner(fields) {
       fields.active,
     ],
   );
-  return getById(rows[0].id);
+  return rows[0].id;
 }
 
-async function updateBanner(id, fields) {
+// `maxPerCategory` makes the category limit authoritative: the count and the
+// insert run in one transaction under a per-category lock, so concurrent
+// requests cannot both pass the check.
+async function createBanner(fields, { maxPerCategory = null } = {}) {
+  if (fields.type !== "CATEGORY" || !maxPerCategory) {
+    return getById(await insertBanner(pool, fields));
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await lockCategoryBanners(client, fields.category_id);
+    await assertCategoryCapacity(client, fields.category_id, maxPerCategory);
+    const id = await insertBanner(client, fields);
+    await client.query("COMMIT");
+    return getById(id);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// `capacityCheck` ({ categoryId, max }) is passed only when the banner is
+// entering a category (new category, or HOME -> CATEGORY). The banner itself is
+// excluded from the count, so ordinary edits of a full category are unaffected.
+async function updateBanner(id, fields, { capacityCheck = null } = {}) {
+  if (capacityCheck) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await lockCategoryBanners(client, capacityCheck.categoryId);
+      await assertCategoryCapacity(
+        client,
+        capacityCheck.categoryId,
+        capacityCheck.max,
+        id,
+      );
+      const updated = await runUpdate(client, id, fields);
+      await client.query("COMMIT");
+      return updated ? getById(id) : null;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  const updated = await runUpdate(pool, id, fields);
+  return updated ? getById(id) : null;
+}
+
+async function runUpdate(runner, id, fields) {
   const entries = Object.entries(fields);
-  if (!entries.length) return getById(id);
+  if (!entries.length) return true;
   const setClauses = entries.map((entry, index) => `${entry[0]} = $${index + 1}`);
   const values = entries.map((entry) => entry[1]);
   if (Object.hasOwn(fields, "position")) {
@@ -109,14 +188,14 @@ async function updateBanner(id, fields) {
     values.push(fields.position);
   }
   values.push(id);
-  const { rowCount } = await pool.query(
+  const { rowCount } = await runner.query(
     `UPDATE hero_banners
      SET ${setClauses.join(", ")}, updated_at = NOW()
      WHERE id = $${values.length}
      RETURNING id`,
     values,
   );
-  return rowCount ? getById(id) : null;
+  return rowCount > 0;
 }
 
 async function deleteAndReindex(id) {
@@ -238,7 +317,7 @@ async function getVisibleCategory(categoryId) {
        AND category_id = $1
        AND active = TRUE
      ORDER BY position ASC
-     LIMIT 3`,
+     LIMIT 4`,
     [categoryId],
   );
   return rows;

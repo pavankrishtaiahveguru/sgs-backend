@@ -16,26 +16,41 @@ async function cleanupBannerImages(imageUrls, operation) {
   return successful;
 }
 
-async function validateGroup(type, categoryId, position, excludeId = null) {
+// Active and inactive category banners count together; HOME is unaffected.
+const CATEGORY_BANNER_LIMIT = 4;
+const CATEGORY_LIMIT_MESSAGE = `Maximum ${CATEGORY_BANNER_LIMIT} banners are allowed for this category.`;
+
+async function validateGroup(
+  type,
+  categoryId,
+  position,
+  excludeId = null,
+  { checkCategoryCapacity = !excludeId } = {},
+) {
   if (type === "HOME") {
     if (categoryId) throw new AppError("Homepage banners cannot have a category.", 400);
     if (position < 1 || position > 6) throw new AppError("Invalid banner position.", 400);
   } else {
     if (!categoryId) throw new AppError("Category ID is required for category banners.", 400);
-    if (position < 1 || position > 3) throw new AppError("Invalid banner position.", 400);
+    if (position < 1 || position > CATEGORY_BANNER_LIMIT) {
+      throw new AppError("Invalid banner position.", 400);
+    }
     const category = await bannerRepository.getCategory(categoryId);
     if (!category) throw new AppError("Category not found.", 404);
   }
 
-  const count = await bannerRepository.countInGroup(type, type === "CATEGORY" ? categoryId : null, excludeId);
-  const limit = type === "HOME" ? 6 : 3;
-  if (!excludeId && count >= limit) {
-    throw new AppError(
-      type === "HOME"
-        ? "Homepage can have a maximum of 6 banners"
-        : "A category can have a maximum of 3 banners",
-      400,
-    );
+  if (type === "HOME") {
+    const count = await bannerRepository.countInGroup(type, null, excludeId);
+    if (!excludeId && count >= 6) {
+      throw new AppError("Homepage can have a maximum of 6 banners", 400);
+    }
+  } else if (checkCategoryCapacity) {
+    // Fast, friendly rejection. The repository repeats this check under a
+    // lock and is the authoritative one.
+    const count = await bannerRepository.countInGroup(type, categoryId, excludeId);
+    if (count >= CATEGORY_BANNER_LIMIT) {
+      throw new AppError(CATEGORY_LIMIT_MESSAGE, 409);
+    }
   }
   if (await bannerRepository.positionExists(type, type === "CATEGORY" ? categoryId : null, position, excludeId)) {
     throw new AppError("Banner position is already in use.", 409);
@@ -88,7 +103,9 @@ async function createBanner(data, files) {
       desktop_image: desktopImage,
       mobile_image: mobileImage,
     };
-    return await bannerRepository.createBanner(bannerFields);
+    return await bannerRepository.createBanner(bannerFields, {
+      maxPerCategory: CATEGORY_BANNER_LIMIT,
+    });
   } catch (error) {
     await cleanupBannerImages(uploaded, "Banner creation rollback");
     throw error;
@@ -105,7 +122,14 @@ async function updateBanner(id, data, files) {
       ? data.category_id
       : existing.category_id;
   const position = data.position ?? existing.position;
-  await validateGroup(type, categoryId, position, id);
+  // Capacity only matters when the banner enters a category it is not already
+  // in. Editing a banner inside a full category stays allowed.
+  const entersCategory =
+    type === "CATEGORY" &&
+    (existing.type !== "CATEGORY" || existing.category_id !== categoryId);
+  await validateGroup(type, categoryId, position, id, {
+    checkCategoryCapacity: entersCategory,
+  });
 
   const fields = { ...data, type, category_id: categoryId };
   const uploaded = [];
@@ -128,7 +152,11 @@ async function updateBanner(id, data, files) {
       uploaded.push(fields.mobile_image);
     }
 
-    updated = await bannerRepository.updateBanner(id, fields);
+    updated = await bannerRepository.updateBanner(id, fields, {
+      capacityCheck: entersCategory
+        ? { categoryId, max: CATEGORY_BANNER_LIMIT }
+        : null,
+    });
     if (!updated) throw new AppError("Banner not found.", 404);
   } catch (error) {
     await cleanupBannerImages(uploaded, "Banner update rollback");
@@ -177,7 +205,10 @@ async function reorderBanners(data) {
   if (data.type === "HOME" && data.items.some((item) => item.position > 6)) {
     throw new AppError("Invalid banner position.", 400);
   }
-  if (data.type === "CATEGORY" && data.items.some((item) => item.position > 3)) {
+  if (
+    data.type === "CATEGORY" &&
+    data.items.some((item) => item.position > CATEGORY_BANNER_LIMIT)
+  ) {
     throw new AppError("Invalid banner position.", 400);
   }
   const banners = await bannerRepository.reorder(
@@ -200,6 +231,7 @@ async function listVisibleCategory(categoryId) {
 }
 
 module.exports = {
+  CATEGORY_BANNER_LIMIT,
   listAdmin,
   getAdmin,
   createBanner,

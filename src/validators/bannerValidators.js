@@ -36,7 +36,7 @@ const createBannerSchema = z.object(bannerFields).superRefine((data, context) =>
   if (data.type === "HOME" && data.position > 6) {
     context.addIssue({ code: "custom", message: "Invalid banner position.", path: ["position"] });
   }
-  if (data.type === "CATEGORY" && data.position > 3) {
+  if (data.type === "CATEGORY" && data.position > 4) {
     context.addIssue({ code: "custom", message: "Invalid banner position.", path: ["position"] });
   }
 });
