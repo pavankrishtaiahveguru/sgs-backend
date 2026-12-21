@@ -77,7 +77,9 @@ const env = {
     process.env.DTDC_TRACKING_TOKEN_REFRESH_SECONDS
       ? Number(process.env.DTDC_TRACKING_TOKEN_REFRESH_SECONDS)
       : null,
-  dtdcDefaultServiceTypeId: process.env.DTDC_DEFAULT_SERVICE_TYPE_ID,
+  // Only DTDC Standard is offered. The id is supplied by DTDC for the account;
+  // it is never defaulted or guessed.
+  dtdcStandardServiceTypeId: process.env.DTDC_STANDARD_SERVICE_TYPE_ID,
   dtdcDefaultLoadType: process.env.DTDC_DEFAULT_LOAD_TYPE,
   dtdcDefaultConsignmentType: process.env.DTDC_DEFAULT_CONSIGNMENT_TYPE,
   dtdcCommodityId: process.env.DTDC_COMMODITY_ID,

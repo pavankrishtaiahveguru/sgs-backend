@@ -692,7 +692,7 @@ test("checkout converts each product weight and multiplies by quantity for DTDC 
   assert.ok(quote.dtdcServices.every((service) => !service.available));
 });
 
-test("delivery quotes expose four services and keep unconfigured carriers unavailable", async () => {
+test("delivery quotes expose three services and keep unconfigured carriers unavailable", async () => {
   const quote = await orderService.buildQuote(null, {
     ...guestCheckoutInput,
     delivery_service: undefined,
@@ -700,10 +700,10 @@ test("delivery quotes expose four services and keep unconfigured carriers unavai
 
   assert.deepEqual(
     quote.deliveryOptions.map(({ service }) => service),
-    ["DELHIVERY_SURFACE", "DTDC_SURFACE", "DTDC_AIR", "RAPIDO_LOCAL"],
+    ["DELHIVERY_SURFACE", "DTDC_STANDARD", "RAPIDO_LOCAL"],
   );
-  assert.ok(quote.deliveryOptions.slice(0, 3).every((option) => !option.available));
-  assert.equal(quote.deliveryOptions[3].available, true);
+  assert.ok(quote.deliveryOptions.slice(0, 2).every((option) => !option.available));
+  assert.equal(quote.deliveryOptions[2].available, true);
   assert.equal(quote.shipping, null);
   assert.equal(quote.total, null);
 });
@@ -739,8 +739,8 @@ test("Rapido quote sums configured per-product prices times quantities", async (
 test("Rapido accepts an explicit zero price as free local delivery", async () => {
   const quote = await orderService.buildQuote(null, guestCheckoutInput);
 
-  assert.equal(quote.deliveryOptions[3].available, true);
-  assert.equal(quote.deliveryOptions[3].amount, "0.00");
+  assert.equal(quote.deliveryOptions[2].available, true);
+  assert.equal(quote.deliveryOptions[2].amount, "0.00");
   assert.equal(quote.selectedDeliveryService, "RAPIDO_LOCAL");
   assert.equal(quote.shipping, "0.00");
   assert.equal(quote.total, quote.subtotal);
@@ -761,8 +761,8 @@ test("Rapido variants use the parent product price for each ordered unit", async
   });
 
   assert.equal(quote.items[0].variantId, state.variantProduct.variant_id);
-  assert.equal(quote.deliveryOptions[3].available, true);
-  assert.equal(quote.deliveryOptions[3].amount, "9.50");
+  assert.equal(quote.deliveryOptions[2].available, true);
+  assert.equal(quote.deliveryOptions[2].amount, "9.50");
   assert.equal(quote.shipping, "9.50");
 });
 
@@ -776,8 +776,8 @@ test("Rapido is unavailable outside the exact configured pincode allowlist", asy
     },
   });
 
-  assert.equal(quote.deliveryOptions[3].available, false);
-  assert.match(quote.deliveryOptions[3].reason, /not configured for this pincode/i);
+  assert.equal(quote.deliveryOptions[2].available, false);
+  assert.match(quote.deliveryOptions[2].reason, /not configured for this pincode/i);
   assert.equal(quote.selectedDeliveryService, null);
 });
 
@@ -785,8 +785,8 @@ test("Rapido requires a configured price for every product", async () => {
   state.baseProduct.rapido_local_delivery_price = null;
   const quote = await orderService.buildQuote(null, guestCheckoutInput);
 
-  assert.equal(quote.deliveryOptions[3].available, false);
-  assert.match(quote.deliveryOptions[3].reason, /price is not configured/i);
+  assert.equal(quote.deliveryOptions[2].available, false);
+  assert.match(quote.deliveryOptions[2].reason, /price is not configured/i);
   assert.equal(quote.selectedDeliveryService, null);
 });
 
@@ -1634,7 +1634,7 @@ test("checkout quote names products without a weight and keeps Rapido available"
   const quote = await orderService.buildQuote("customer-1", { ...checkoutInput, delivery_service: undefined });
 
   assert.match(quote.deliveryOptions[0].reason, /^Product weight is missing for: /);
-  assert.equal(quote.deliveryOptions[3].available, true);
+  assert.equal(quote.deliveryOptions[2].available, true);
   assert.equal(carrier.calls.length, 0);
 });
 

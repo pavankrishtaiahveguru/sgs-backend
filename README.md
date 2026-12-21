@@ -426,27 +426,23 @@ resolve them with `PATCH /api/admin/orders/pickup-requests/:id/resolve`
 `GET /api/admin/orders/pickup-requests`. Migration
 `038_delhivery_pickup_failed_status.sql` must be applied before this code runs.
 
-### DTDC Surface and Air
+### DTDC Standard
 
-`src/services/dtdcAdapter.js` defines separate `DTDC_SURFACE` and `DTDC_AIR`
-adapter instances and a normalized internal serviceability/quote/shipment
-contract. It also provides quantity-aware conversion of catalog weights to
-grams. The adapters accept injected provider operations so documented API
-requests and response mappings can be added independently for Surface and Air.
-No DTDC URLs, payloads, authentication, service codes, or provider response
-formats are assumed or called by this implementation.
+DTDC has one service, `DTDC_STANDARD` (the former Surface and Air services were
+removed). `src/services/dtdcAdapter.js` defines its adapter and a normalized
+quote contract. DTDC publishes no rate API, so checkout always reports DTDC
+Standard unavailable; no rate is invented.
 
-DTDC is not yet a selectable checkout or shipment-creation option. Checkout
-reports it unavailable until the official DTDC API documentation, account
-credentials, and confirmed origin pincode are provided and the provider
-operations are implemented and verified. `DTDC_ORIGIN_PINCODE` is backend-only;
-DTDC credentials must remain backend environment variables and must not be
-added to frontend configuration. The existing checkout shipping calculation
-and Delhivery workflow are unchanged. No DTDC shipment, label, pickup, tracking,
-or cancellation requests are sent. Migration
-`027_carrier_service_metadata.sql` adds the selected-service and carrier-service
-fields while backfilling existing shipments as Delhivery Surface. Apply it with
-`npm run migrate` after reviewing the target database.
+Bookings send `service_type_id` from `DTDC_STANDARD_SERVICE_TYPE_ID`, the value
+DTDC assigned to your account for Standard. It has no default and must never be
+guessed or copied from documentation examples. If it is missing or malformed,
+booking fails with a 503 configuration error before any DTDC call. Only orders
+placed with carrier DTDC and service `DTDC_STANDARD` can be booked; historical
+Surface/Air orders are refused (409) but their existing shipments keep label,
+cancel and tracking support. Migration `045_dtdc_standard_service.sql` extends
+the service CHECK constraints (additive; keeps the old values for history) and
+must be applied with `npm run migrate` after reviewing the target database.
+Credentials remain backend-only environment variables.
 
 ## Database
 

@@ -62,7 +62,7 @@ const rapidoOrder = {
 const dtdcOrder = {
   ...rapidoOrder,
   shipping_carrier: "DTDC",
-  shipping_service: "DTDC_SURFACE",
+  shipping_service: "DTDC_STANDARD",
   delivery_method: "CARRIER",
 };
 const delhiveryOrder = {
@@ -81,7 +81,7 @@ test("resolveOrderCarrier respects the stored carrier and handles legacy orders"
     "DELHIVERY",
   );
   assert.equal(
-    resolveOrderCarrier({ shipping_carrier: null, shipping_service: "DTDC_AIR" }),
+    resolveOrderCarrier({ shipping_carrier: null, shipping_service: "DTDC_STANDARD" }),
     "DTDC",
   );
   assert.equal(
@@ -344,7 +344,7 @@ test("DTDC services stay unavailable at checkout without a verified adapter", as
     destinationPincode: "500001",
     totalWeightGrams: 500,
   });
-  assert.deepEqual(services.map((service) => service.service), ["DTDC_SURFACE", "DTDC_AIR"]);
+  assert.deepEqual(services.map((service) => service.service), ["DTDC_STANDARD"]);
   for (const service of services) {
     assert.equal(service.available, false);
     assert.equal(service.amount, undefined);

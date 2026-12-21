@@ -1,8 +1,9 @@
 const AppError = require("../utils/appError");
 
+// DTDC Standard is the only DTDC service SGS offers.
+const DTDC_STANDARD_SERVICE = "DTDC_STANDARD";
 const DTDC_SERVICES = Object.freeze({
-  DTDC_SURFACE: "DTDC Surface",
-  DTDC_AIR: "DTDC Air",
+  [DTDC_STANDARD_SERVICE]: "DTDC Standard",
 });
 
 const OPERATIONS = Object.freeze([
@@ -179,6 +180,7 @@ async function quoteDtdcServices({
   destinationPincode,
   totalWeightGrams,
   dimensions = null,
+  standardServiceConfigured = true,
 }) {
   const services = Object.keys(DTDC_SERVICES);
   const origin = /^\d{6}$/.test(String(originPincode || "").trim())
@@ -198,6 +200,9 @@ async function quoteDtdcServices({
 
       if (!origin) {
         return unavailable("DTDC origin pincode is not configured.");
+      }
+      if (!standardServiceConfigured) {
+        return unavailable("DTDC Standard service type is not configured.");
       }
       if (!Number.isFinite(totalWeightGrams) || totalWeightGrams <= 0) {
         return unavailable("Product weight is required for a DTDC quote.");
@@ -243,6 +248,7 @@ async function quoteDtdcServices({
 }
 
 module.exports = {
+  DTDC_STANDARD_SERVICE,
   DTDC_SERVICES,
   OPERATIONS,
   createDtdcAdapter,

@@ -134,11 +134,11 @@ function registerTests() {
       serviceName: "Local Kamareddy Delivery",
       deliveryMethod: "LOCAL_MANUAL",
     });
-  const dtdc = (service = "DTDC_SURFACE") =>
+  const dtdc = (service = "DTDC_STANDARD") =>
     makeOrder({
       carrier: "DTDC",
       service,
-      serviceName: service === "DTDC_AIR" ? "DTDC Air" : "DTDC Surface",
+      serviceName: service === "DTDC_STANDARD" ? "DTDC Standard" : service === "DTDC_AIR" ? "DTDC Air" : "DTDC Surface",
       deliveryMethod: "CARRIER",
     });
   const delhivery = () =>
@@ -349,7 +349,7 @@ function registerTests() {
       orderService.buildQuote(fx.userId, input, pool, options);
 
     // Delhivery and DTDC are never selectable without verified rates/serviceability.
-    for (const service of ["DELHIVERY_SURFACE", "DTDC_SURFACE", "DTDC_AIR"]) {
+    for (const service of ["DELHIVERY_SURFACE", "DTDC_STANDARD"]) {
       await assert.rejects(
         quote(base({ delivery_service: service })),
         (error) => error.statusCode === 409,
@@ -506,7 +506,7 @@ function registerTests() {
   });
 
   test("Delhivery cannot reserve or operate on Rapido or DTDC orders; legacy orders fall back to Delhivery", async () => {
-    for (const make of [rapido, () => dtdc("DTDC_SURFACE"), () => dtdc("DTDC_AIR")]) {
+    for (const make of [rapido, () => dtdc("DTDC_STANDARD"), () => dtdc("DTDC_SURFACE"), () => dtdc("DTDC_AIR")]) {
       const order = await make();
       const client = forbiddenCarrierClient();
       await assert.rejects(
@@ -530,7 +530,7 @@ function registerTests() {
     const withDtdcRow = await delhivery();
     await pool.query(
       `INSERT INTO order_shipments (order_id, external_order_reference, creation_status, request_fingerprint, provider, carrier_service, service_name)
-       VALUES ($1,$2,'FAILED','fp','DTDC','DTDC_SURFACE','DTDC Surface')`,
+       VALUES ($1,$2,'FAILED','fp','DTDC','DTDC_STANDARD','DTDC Standard')`,
       [withDtdcRow.id, withDtdcRow.order_number],
     );
     await assert.rejects(
@@ -590,7 +590,7 @@ function registerTests() {
     const awb = `DTDC${sfx}`.toUpperCase();
     await pool.query(
       `INSERT INTO order_shipments (order_id, external_order_reference, creation_status, request_fingerprint, provider, carrier_service, service_name, awb)
-       VALUES ($1,$2,'UNKNOWN','fp','DTDC','DTDC_SURFACE','DTDC Surface',$3)`,
+       VALUES ($1,$2,'UNKNOWN','fp','DTDC','DTDC_STANDARD','DTDC Standard',$3)`,
       [dtdcOrder.id, dtdcOrder.order_number, awb],
     );
     const event = (eventAwb, fingerprint) => ({

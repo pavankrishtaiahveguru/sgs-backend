@@ -7,6 +7,7 @@ const guestOrderTokenHash = require("../utils/guestOrderTokenHash");
 const orderRepository = require("../repositories/orderRepository");
 const orderTrackingRepository = require("../repositories/orderTrackingRepository");
 const { quoteDtdcServices } = require("./dtdcAdapter");
+const { isValidServiceTypeId } = require("../integrations/dtdc/dtdcConfig");
 const {
   resolveUnitShipping,
   calculatePackage,
@@ -16,8 +17,7 @@ const { quoteDelhivery } = require("./delhiveryQuoteService");
 
 const DELIVERY_SERVICE_CODES = Object.freeze([
   "DELHIVERY_SURFACE",
-  "DTDC_SURFACE",
-  "DTDC_AIR",
+  "DTDC_STANDARD",
   "RAPIDO_LOCAL",
 ]);
 const CHECKOUT_QUOTE_TTL_MS = 5 * 60 * 1000;
@@ -579,6 +579,7 @@ async function buildQuote(
     originPincode: env.dtdcOriginPincode,
     destinationPincode: address.postal_code,
     totalWeightGrams,
+    standardServiceConfigured: isValidServiceTypeId(env.dtdcStandardServiceTypeId),
   });
   const rapidoPincodeIsServiceable =
     env.rapidoLocalServiceablePincodes.includes(address.postal_code);

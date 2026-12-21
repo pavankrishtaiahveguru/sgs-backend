@@ -33,6 +33,7 @@ const {
   normalizeTrackingMode,
 } = require("../integrations/dtdc/dtdcMapper");
 const { gramsToKilograms } = require("./dtdcWeightService");
+const { DTDC_STANDARD_SERVICE } = require("./dtdcAdapter");
 
 function makeClient() {
   return createDtdcClient({ diagnosticsWriter: recordOperation });
@@ -63,6 +64,21 @@ function validateDimensions(input) {
 
 async function getStatus() {
   return getDtdcStatus();
+}
+
+// Only DTDC Standard can be booked. An order placed under any other DTDC
+// service (including the retired Surface and Air) is refused rather than being
+// booked silently as Standard.
+function assertDtdcStandardOrder(order) {
+  if (order.shipping_carrier !== "DTDC") {
+    throw new AppError("This order was not booked with DTDC.", 409);
+  }
+  if (order.shipping_service !== DTDC_STANDARD_SERVICE) {
+    throw new AppError(
+      `This order was placed with ${order.shipping_service || "an unknown service"}, which is not DTDC Standard. It cannot be booked as DTDC Standard.`,
+      409,
+    );
+  }
 }
 
 async function getShipmentOrder(orderId) {
@@ -127,9 +143,7 @@ async function reserveDtdcShipment(orderId, fingerprint, requestSummary, dimensi
     if (!["CONFIRMED", "PROCESSING"].includes(order.shipping_status)) {
       throw new AppError("This order is not eligible for DTDC shipment creation.", 409);
     }
-    if (order.shipping_carrier !== "DTDC") {
-      throw new AppError("This order was not booked with DTDC.", 409);
-    }
+    assertDtdcStandardOrder(order);
     const shipmentResult = await client.query(
       `SELECT creation_status FROM order_shipments
        WHERE order_id = $1 FOR UPDATE`,
@@ -262,7 +276,7 @@ function buildBookingPayload(order, dimensions) {
   const weight = gramsToKilograms(weightGrams);
   const consignment = {
     customer_code: config.customerCode,
-    service_type_id: config.defaultServiceTypeId,
+    service_type_id: config.standardServiceTypeId,
     load_type: config.defaultLoadType,
     consignment_type: config.defaultConsignmentType,
     description,
@@ -329,6 +343,7 @@ async function createShipment(orderId, adminInput = {}) {
   assertBookingConfigured(config);
   const dimensions = validateDimensions(adminInput);
   const order = await getShipmentOrder(orderId);
+  assertDtdcStandardOrder(order);
   // The pincode API is separate from the booking API and is not covered by the
   // documented api-key services. When it is not configured, DTDC itself rejects
   // an unserviceable destination (per-consignment success=false).

@@ -24,7 +24,7 @@ test("persists the selected shipping service with the backend-calculated shippin
       couponId: null,
       checkoutFingerprint: "fingerprint",
       reservationExpiresAt: new Date(Date.now() + 60_000),
-      shippingService: "DTDC_AIR",
+      shippingService: "DTDC_STANDARD",
       shippingCarrier: "DTDC",
       shippingServiceName: "Air",
       packageWeightGrams: 1250,
@@ -35,7 +35,7 @@ test("persists the selected shipping service with the backend-calculated shippin
 
   assert.match(captured.sql, /shipping_service/);
   assert.equal(captured.values[6], "145.00");
-  assert.equal(captured.values[14], "DTDC_AIR");
+  assert.equal(captured.values[14], "DTDC_STANDARD");
   assert.equal(captured.values[15], "DTDC");
   assert.equal(captured.values[16], "Air");
   assert.equal(captured.values[17], 1250);

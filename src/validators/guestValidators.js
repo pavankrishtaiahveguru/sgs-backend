@@ -6,8 +6,7 @@ const deliveryPincodeSchema = z
   .regex(/^\d{6}$/, "Enter a valid 6-digit delivery pincode.");
 const deliveryServiceSchema = z.enum([
   "DELHIVERY_SURFACE",
-  "DTDC_SURFACE",
-  "DTDC_AIR",
+  "DTDC_STANDARD",
   "RAPIDO_LOCAL",
 ]);
 

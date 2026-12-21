@@ -284,7 +284,7 @@ function registerTests() {
       pool,
       { requireDeliveryService: false },
     );
-    for (const service of ["DTDC_SURFACE", "DTDC_AIR"]) {
+    for (const service of ["DTDC_STANDARD"]) {
       const option = quote.deliveryOptions.find((entry) => entry.service === service);
       assert.equal(option.available, false);
     }

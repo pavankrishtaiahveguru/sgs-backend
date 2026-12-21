@@ -104,13 +104,13 @@ function registerTests() {
     const order = await one(
       `INSERT INTO orders (user_id, subtotal, total_amount, shipping_address,
          payment_status, shipping_status, shipping_carrier, shipping_service)
-       VALUES ($1, 10, 10, '{}', $2, $3, 'DTDC', 'DTDC_SURFACE') RETURNING id`,
+       VALUES ($1, 10, 10, '{}', $2, $3, 'DTDC', 'DTDC_STANDARD') RETURNING id`,
       [fx.userId, paymentStatus, shippingStatus],
     );
     const shipment = await one(
       `INSERT INTO order_shipments (order_id, provider, carrier_service, service_name,
          external_order_reference, shipment_reference, awb, creation_status, request_fingerprint)
-       VALUES ($1, 'DTDC', 'DTDC_SURFACE', 'DTDC Surface', $2, $2, $2, 'CREATED', 'fp')
+       VALUES ($1, 'DTDC', 'DTDC_STANDARD', 'DTDC Standard', $2, $2, $2, 'CREATED', 'fp')
        RETURNING id`,
       [order.id, awb],
     );

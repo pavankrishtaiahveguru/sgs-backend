@@ -64,7 +64,7 @@ function getDtdcConfig() {
     password: env.dtdcPassword,
     trackingToken: env.dtdcTrackingToken,
     trackingTokenRefreshSeconds: env.dtdcTrackingTokenRefreshSeconds,
-    defaultServiceTypeId: env.dtdcDefaultServiceTypeId,
+    standardServiceTypeId: env.dtdcStandardServiceTypeId,
     defaultLoadType: env.dtdcDefaultLoadType || "NON-DOCUMENT",
     defaultConsignmentType: env.dtdcDefaultConsignmentType || "Forward",
     commodityId: env.dtdcCommodityId,
@@ -130,13 +130,29 @@ function assertDtdcEnvironment(config) {
   }
 }
 
+// A DTDC service type id as DTDC documents them is a short label or code
+// (for example with spaces or digits). Anything blank, over-long or containing
+// control or markup characters is rejected before any request is made.
+function isValidServiceTypeId(value) {
+  return (
+    typeof value === "string" &&
+    value === value.trim() &&
+    /^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,49}$/.test(value)
+  );
+}
+
 function assertBookingConfigured(config) {
   assertDtdcEnvironment(config);
+  if (!isValidServiceTypeId(config.standardServiceTypeId)) {
+    throw new AppError(
+      "DTDC Standard service type is not configured. Set DTDC_STANDARD_SERVICE_TYPE_ID to the value DTDC supplied.",
+      503,
+    );
+  }
   if (
     !isConfiguredUrl(config.orderApiBaseUrl) ||
     !config.apiKey ||
     !config.customerCode ||
-    !config.defaultServiceTypeId ||
     !config.commodityId ||
     !config.origin.name ||
     !config.origin.phone ||
@@ -172,7 +188,7 @@ function getMissingDtdcSettings(config = getDtdcConfig()) {
     booking: [
       ["DTDC_API_KEY", config.apiKey],
       ["DTDC_CUSTOMER_CODE", config.customerCode],
-      ["DTDC_DEFAULT_SERVICE_TYPE_ID", config.defaultServiceTypeId],
+      ["DTDC_STANDARD_SERVICE_TYPE_ID", isValidServiceTypeId(config.standardServiceTypeId) ? "set" : ""],
       ["DTDC_COMMODITY_ID", config.commodityId],
       ["DTDC_ORIGIN_NAME", config.origin.name],
       ["DTDC_ORIGIN_PHONE", config.origin.phone],
@@ -214,11 +230,12 @@ function getDtdcStatus() {
     // service that cannot run on the shared api-key.
     tracking_requires_separate_credentials: true,
     tracking_credentials_present: trackingMissing.length === 0,
+    standard_service_configured: isValidServiceTypeId(config.standardServiceTypeId),
     booking_configured: Boolean(
       isConfiguredUrl(config.orderApiBaseUrl) &&
       config.apiKey &&
       config.customerCode &&
-      config.defaultServiceTypeId &&
+      isValidServiceTypeId(config.standardServiceTypeId) &&
       config.commodityId,
     ),
     pincode_configured: isConfiguredUrl(config.pincodeApiBaseUrl),
@@ -247,6 +264,7 @@ module.exports = {
   assertBookingConfigured,
   assertTrackingConfigured,
   assertLabelConfigured,
+  isValidServiceTypeId,
   assertCancellationConfigured,
   getDtdcStatus,
   getMissingDtdcSettings,

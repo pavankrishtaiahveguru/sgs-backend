@@ -38,15 +38,14 @@ test("normalizes independently configured Surface and Air quotes", async () => {
 
   const options = await quoteDtdcServices({
     adapters: {
-      DTDC_SURFACE: makeAdapter("DTDC_SURFACE", "87.50"),
-      DTDC_AIR: makeAdapter("DTDC_AIR", 145),
+      DTDC_STANDARD: makeAdapter("DTDC_STANDARD", "87.50"),
     },
     originPincode: "503111",
     destinationPincode: "400001",
     totalWeightGrams: 1250,
   });
 
-  assert.deepEqual(requested, ["DTDC_SURFACE", "DTDC_AIR"]);
+  assert.deepEqual(requested, ["DTDC_STANDARD"]);
   assert.deepEqual(
     options.map(({ service, available, amount, service_name }) => ({
       service,
@@ -56,22 +55,16 @@ test("normalizes independently configured Surface and Air quotes", async () => {
     })),
     [
       {
-        service: "DTDC_SURFACE",
+        service: "DTDC_STANDARD",
         available: true,
         amount: "87.50",
-        service_name: "DTDC Surface",
-      },
-      {
-        service: "DTDC_AIR",
-        available: true,
-        amount: "145.00",
-        service_name: "DTDC Air",
+        service_name: "DTDC Standard",
       },
     ],
   );
 });
 
-test("keeps Air available when the independent Surface rate request fails", async () => {
+test("a DTDC Standard rate timeout makes it unavailable, never free", async () => {
   const makeAdapter = (service, failQuote = false) =>
     createDtdcAdapter({
       service,
@@ -98,8 +91,7 @@ test("keeps Air available when the independent Surface rate request fails", asyn
 
   const options = await quoteDtdcServices({
     adapters: {
-      DTDC_SURFACE: makeAdapter("DTDC_SURFACE", true),
-      DTDC_AIR: makeAdapter("DTDC_AIR"),
+      DTDC_STANDARD: makeAdapter("DTDC_STANDARD", true),
     },
     originPincode: "503111",
     destinationPincode: "400001",
@@ -108,8 +100,31 @@ test("keeps Air available when the independent Surface rate request fails", asyn
 
   assert.equal(options[0].available, false);
   assert.equal(options[0].reason, "DTDC shipping quote timed out.");
-  assert.equal(options[1].available, true);
-  assert.equal(options[1].amount, "125.00");
+  assert.equal(options.length, 1);
+  assert.equal(options[0].amount, undefined);
+});
+
+test("DTDC Standard is the only DTDC service and stays unavailable until its service type is configured", async () => {
+  const { DTDC_SERVICES } = require("../src/services/dtdcAdapter");
+  assert.deepEqual(Object.keys(DTDC_SERVICES), ["DTDC_STANDARD"]);
+  assert.equal(DTDC_SERVICES.DTDC_STANDARD, "DTDC Standard");
+  assert.throws(() => createDtdcAdapter({ service: "DTDC_SURFACE" }), (e) => e.statusCode === 400);
+  assert.throws(() => createDtdcAdapter({ service: "DTDC_AIR" }), (e) => e.statusCode === 400);
+  let adapterCalled = false;
+  const adapter = createDtdcAdapter({
+    service: "DTDC_STANDARD",
+    operations: { checkServiceability: async () => { adapterCalled = true; } },
+  });
+  const options = await quoteDtdcServices({
+    adapters: { DTDC_STANDARD: adapter },
+    originPincode: "503111",
+    destinationPincode: "400001",
+    totalWeightGrams: 500,
+    standardServiceConfigured: false,
+  });
+  assert.equal(options[0].available, false);
+  assert.match(options[0].reason, /service type is not configured/i);
+  assert.equal(adapterCalled, false);
 });
 
 test("converts product weights to grams after multiplying ordered quantity", () => {
@@ -146,21 +161,21 @@ test("rejects malformed or expired DTDC quotes", () => {
     () =>
       normalizeDtdcQuote(
         {
-          service: "DTDC_SURFACE",
+          service: "DTDC_STANDARD",
           serviceable: true,
           amount: 10,
           currency: "INR",
           quoteReference: "surface-1",
           expiresAt: new Date(Date.now() - 1000).toISOString(),
         },
-        "DTDC_SURFACE",
+        "DTDC_STANDARD",
       ),
     (error) => error instanceof AppError && error.statusCode === 502,
   );
   assert.equal(
     normalizeDtdcQuote(
       { serviceable: false, reason: "Route unavailable" },
-      "DTDC_AIR",
+      "DTDC_STANDARD",
     ).available,
     false,
   );
@@ -195,7 +210,7 @@ test("does not claim DTDC services are available without configuration or confir
 
   let quoteCalled = false;
   const unavailableAdapter = createDtdcAdapter({
-    service: "DTDC_SURFACE",
+    service: "DTDC_STANDARD",
     operations: {
       checkServiceability: async ({ pincode }) => ({
         pincode,
@@ -208,7 +223,7 @@ test("does not claim DTDC services are available without configuration or confir
     },
   });
   const options = await quoteDtdcServices({
-    adapters: { DTDC_SURFACE: unavailableAdapter },
+    adapters: { DTDC_STANDARD: unavailableAdapter },
     originPincode: "503111",
     destinationPincode: "400001",
     totalWeightGrams: 500,
@@ -222,7 +237,7 @@ test("does not claim DTDC services are available without configuration or confir
 test("reports an unavailable service when weight or carrier operations are missing", async () => {
   const missingWeight = await quoteDtdcServices({
     adapters: {
-      DTDC_SURFACE: createDtdcAdapter({ service: "DTDC_SURFACE" }),
+      DTDC_STANDARD: createDtdcAdapter({ service: "DTDC_STANDARD" }),
     },
     originPincode: "503111",
     destinationPincode: "400001",
@@ -230,7 +245,7 @@ test("reports an unavailable service when weight or carrier operations are missi
   });
   assert.match(missingWeight[0].reason, /weight is required/i);
 
-  const adapter = createDtdcAdapter({ service: "DTDC_AIR" });
+  const adapter = createDtdcAdapter({ service: "DTDC_STANDARD" });
   await assert.rejects(
     adapter.getQuote({}),
     (error) => error instanceof AppError && error.statusCode === 503,

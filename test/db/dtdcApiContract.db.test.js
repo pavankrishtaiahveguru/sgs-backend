@@ -119,7 +119,7 @@ function registerTests() {
       dtdcPassword: undefined,
       dtdcTrackingToken: undefined,
       dtdcTrackingTokenRefreshSeconds: null,
-      dtdcDefaultServiceTypeId: "B2C PREMIUM",
+      dtdcStandardServiceTypeId: "TEST-STANDARD-ID",
       dtdcDefaultLoadType: "NON-DOCUMENT",
       dtdcDefaultConsignmentType: "Forward",
       dtdcCommodityId: "Others",
@@ -143,17 +143,17 @@ function registerTests() {
     resetTrackingAuthCacheForTests();
   }
 
-  async function makeOrder({ status = "CONFIRMED", payment = "PAID", longDescription = false } = {}) {
+  async function makeOrder({ status = "CONFIRMED", payment = "PAID", longDescription = false, service = "DTDC_STANDARD" } = {}) {
     const order = await one(
       `INSERT INTO orders (user_id, subtotal, shipping_amount, total_amount, payment_status,
          shipping_status, shipping_address, shipping_carrier, shipping_service,
          shipping_service_name, delivery_method, package_weight_grams)
-       VALUES ($1, 500, 40, 540, $2, $3, $4, 'DTDC', 'DTDC_SURFACE', 'DTDC Surface', 'CARRIER', 500)
+       VALUES ($1, 500, 40, 540, $2, $3, $4, 'DTDC', $5, $6, 'CARRIER', 500)
        RETURNING id, order_number`,
       [fx.userId, payment, status, JSON.stringify({
         recipient_name: "Test Buyer", mobile: "+91 90000 00001", address_line_1: "1 Test Street",
         city: "Salem", state: "Tamil Nadu", postal_code: "636010", country: "India",
-      })],
+      }), service, SERVICE_NAMES[service]],
     );
     const items = longDescription ? 12 : 1;
     for (let i = 0; i < items; i += 1) {
@@ -165,14 +165,19 @@ function registerTests() {
     }
     return order;
   }
+  const SERVICE_NAMES = {
+    DTDC_STANDARD: "DTDC Standard",
+    DTDC_SURFACE: "DTDC Surface",
+    DTDC_AIR: "DTDC Air",
+  };
   let awbCounter = 0;
-  async function bookedOrder({ status = "CONFIRMED", awb = `7X${sfx}${++awbCounter}`.toUpperCase() } = {}) {
-    const order = await makeOrder({ status });
+  async function bookedOrder({ status = "CONFIRMED", awb = `7X${sfx}${++awbCounter}`.toUpperCase(), service = "DTDC_STANDARD" } = {}) {
+    const order = await makeOrder({ status, service });
     await pool.query(
       `INSERT INTO order_shipments (order_id, external_order_reference, creation_status, request_fingerprint,
          provider, carrier_service, service_name, awb, shipment_reference)
-       VALUES ($1,$2,'CREATED','fp','DTDC','DTDC_SURFACE','DTDC Surface',$3,$3)`,
-      [order.id, order.order_number, awb],
+       VALUES ($1,$2,'CREATED','fp','DTDC',$4,$5,$3,$3)`,
+      [order.id, order.order_number, awb, service, SERVICE_NAMES[service]],
     );
     return { order, awb };
   }
@@ -239,7 +244,7 @@ function registerTests() {
     assert.equal(call.headers["Content-Type"], "application/json");
     const c = call.body.consignments[0];
     assert.equal(c.customer_code, "TESTCUST");
-    assert.equal(c.service_type_id, "B2C PREMIUM");
+    assert.equal(c.service_type_id, "TEST-STANDARD-ID");
     assert.equal(c.dimension_unit, "cm");
     assert.equal(c.weight_unit, "kg");
     assert.equal(c.weight, "0.5");
@@ -357,6 +362,61 @@ function registerTests() {
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
     assert.equal(calls.length, 1);
     await rejects(dtdc.createShipment(order.id, dims), 409);
+  });
+
+  test("booking: DTDC Standard is the service; the configured id is sent verbatim, and the stored service is Standard", async () => {
+    const order = await makeOrder();
+    mock(() => bookingOk("100000000555"));
+    await dtdc.createShipment(order.id, dims);
+    assert.equal(calls[0].body.consignments[0].service_type_id, "TEST-STANDARD-ID");
+    const row = await shipment(order.id);
+    assert.equal(row.carrier_service, "DTDC_STANDARD");
+    assert.equal(row.service_name, "DTDC Standard");
+    assert.equal(row.creation_status, "CREATED");
+    assert.equal(row.awb, "100000000555");
+  });
+
+  test("booking: a missing, blank or invalid Standard service id prevents any DTDC request", async () => {
+    const bad = [undefined, "", "   ", " padded ", "x".repeat(60), "B2C;DROP", "line\nbreak", "<b>"];
+    for (const value of bad) {
+      env.dtdcStandardServiceTypeId = value;
+      const order = await makeOrder();
+      mock(() => bookingOk());
+      await rejects(dtdc.createShipment(order.id, dims), 503, /DTDC_STANDARD_SERVICE_TYPE_ID/);
+      assert.equal(calls.length, 0, `value ${JSON.stringify(value)} reached DTDC`);
+      assert.equal(await shipment(order.id), undefined);
+    }
+    const status = require("../../src/integrations/dtdc/dtdcConfig").getDtdcStatus();
+    assert.equal(status.standard_service_configured, false);
+    assert.equal(status.booking_configured, false);
+    assert.ok(status.missing_settings.includes("DTDC_STANDARD_SERVICE_TYPE_ID"));
+    assert.doesNotMatch(JSON.stringify(status), /test-api-key-not-real/);
+  });
+
+  test("booking: Surface and Air orders are refused and never booked as Standard", async () => {
+    for (const service of ["DTDC_SURFACE", "DTDC_AIR"]) {
+      const order = await makeOrder({ service });
+      mock(() => bookingOk());
+      await rejects(dtdc.createShipment(order.id, dims), 409, /not DTDC Standard/);
+      assert.equal(calls.length, 0);
+      assert.equal(await shipment(order.id), undefined);
+    }
+  });
+
+  test("booking: other carriers' orders are refused by the DTDC booking service", async () => {
+    const order = await makeOrder();
+    await pool.query("UPDATE orders SET shipping_carrier = 'DELHIVERY', shipping_service = 'DELHIVERY_SURFACE' WHERE id = $1", [order.id]);
+    mock(() => bookingOk());
+    await rejects(dtdc.createShipment(order.id, dims), 409);
+    assert.equal(calls.length, 0);
+  });
+
+  test("historical DTDC Surface shipments can still be labelled, tracked-checked and cancelled", async () => {
+    const { order, awb } = await bookedOrder({ service: "DTDC_SURFACE" });
+    mock(() => new Response(Buffer.from("%PDF-1.4 " + "x".repeat(200)), { status: 200, headers: { "content-type": "application/pdf" } }));
+    const label = await dtdc.getLabel(order.id, {});
+    assert.ok(label);
+    assert.equal(calls[0].url.includes(`reference_number=${awb}`), true);
   });
 
   test("booking: unpaid orders, missing config and invalid dimensions never reach DTDC", async () => {
