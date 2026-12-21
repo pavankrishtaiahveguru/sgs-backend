@@ -176,7 +176,19 @@ async function deleteSubcategory(id) {
   const existing = await subcategoryRepository.getSubcategoryById(id);
   if (!existing) throw new AppError("Subcategory not found.", 404);
 
-  const deleted = await subcategoryRepository.deleteSubcategoryIfUnused(id);
+  let deleted;
+  try {
+    deleted = await subcategoryRepository.deleteSubcategoryIfUnused(id);
+  } catch (error) {
+    // nested_subcategories.subcategory_id is ON DELETE RESTRICT.
+    if (error.code === "23503") {
+      throw new AppError(
+        "Cannot delete this subcategory because it still has nested subcategories. Delete or move them first.",
+        409,
+      );
+    }
+    throw error;
+  }
   if (!deleted) {
     const productCount =
       await subcategoryRepository.countProductsForSubcategory(id);

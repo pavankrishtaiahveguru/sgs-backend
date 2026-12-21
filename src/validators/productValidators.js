@@ -107,6 +107,11 @@ const createProductSchema = z.object({
   short_description: z.string().trim().max(500).optional().nullable(),
   category_id: z.string().uuid("Category ID must be a valid UUID."),
   subcategory_id: z.string().uuid("Subcategory ID must be a valid UUID.").optional().nullable(),
+  nested_subcategory_id: z
+    .string()
+    .uuid("Nested subcategory ID must be a valid UUID.")
+    .optional()
+    .nullable(),
   price: z.coerce.number().positive(),
   original_price: z.coerce.number().positive().optional().nullable(),
   weight: requiredNumber(z.number().positive()),
@@ -134,6 +139,11 @@ const updateProductSchema = z.object({
   short_description: z.string().trim().max(500).optional().nullable(),
   category_id: z.string().uuid("Category ID must be a valid UUID.").optional(),
   subcategory_id: z.string().uuid("Subcategory ID must be a valid UUID.").optional().nullable(),
+  nested_subcategory_id: z
+    .string()
+    .uuid("Nested subcategory ID must be a valid UUID.")
+    .optional()
+    .nullable(),
   price: z.coerce.number().positive().optional(),
   original_price: z.coerce.number().positive().optional().nullable(),
   weight: requiredNumber(z.number().positive()).optional(),
@@ -220,6 +230,14 @@ const publicProductListQuerySchema = z.object({
     .string()
     .uuid("Subcategory ID must be a valid UUID.")
     .optional(),
+  nested_subcategory_id: z
+    .string()
+    .uuid("Nested subcategory ID must be a valid UUID.")
+    .optional(),
+  scope_nested_subcategory_id: z
+    .string()
+    .uuid("Nested subcategory ID must be a valid UUID.")
+    .optional(),
   subcategory: queryList(
     z.string().uuid("Subcategory ID must be a valid UUID."),
   ),
@@ -240,6 +258,16 @@ const publicProductListQuerySchema = z.object({
     message: "Category scope is required when filtering by subcategory scope.",
     path: ["scope_category_id"],
   },
+).refine(
+  (filters) =>
+    !(filters.scope_nested_subcategory_id || filters.nested_subcategory_id) ||
+    ((filters.scope_subcategory_id || filters.subcategory_id) &&
+      (filters.scope_category_id || filters.category_id)),
+  {
+    message:
+      "Category and subcategory are required when filtering by nested subcategory.",
+    path: ["scope_subcategory_id"],
+  },
 );
 
 const productFilterScopeQuerySchema = z
@@ -249,10 +277,18 @@ const productFilterScopeQuerySchema = z
       .string()
       .uuid("Subcategory ID must be a valid UUID.")
       .optional(),
+    nested_subcategory_id: z
+      .string()
+      .uuid("Nested subcategory ID must be a valid UUID.")
+      .optional(),
   })
   .refine((scope) => !scope.subcategory_id || scope.category_id, {
     message: "Category ID is required when filtering by subcategory.",
     path: ["category_id"],
+  })
+  .refine((scope) => !scope.nested_subcategory_id || scope.subcategory_id, {
+    message: "Subcategory ID is required when filtering by nested subcategory.",
+    path: ["subcategory_id"],
   });
 
 const relatedProductsQuerySchema = z.object({

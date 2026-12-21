@@ -1,6 +1,7 @@
 const { randomUUID } = require("node:crypto");
 const categoryRepository = require("../repositories/categoryRepository");
 const subcategoryRepository = require("../repositories/subcategoryRepository");
+const nestedSubcategoryRepository = require("../repositories/nestedSubcategoryRepository");
 const storageService = require("./storageService");
 const AppError = require("../utils/appError");
 const normalizeSlug = require("../utils/slug");
@@ -57,8 +58,23 @@ async function getCategoryBySlug(slug, { includeInactive = false } = {}) {
 
 async function getPublicCategoryBySlug(slug) {
   const category = await getCategoryBySlug(slug);
-  category.subcategories =
-    await subcategoryRepository.getActiveSubcategoriesByCategoryId(category.id);
+  const [subcategories, nestedSubcategories] = await Promise.all([
+    subcategoryRepository.getActiveSubcategoriesByCategoryId(category.id),
+    nestedSubcategoryRepository.getActiveNestedSubcategories({
+      categoryId: category.id,
+    }),
+  ]);
+  // Additive: each subcategory gains `nested_subcategories` (possibly empty).
+  const nestedBySubcategory = new Map();
+  for (const nested of nestedSubcategories) {
+    const group = nestedBySubcategory.get(nested.subcategory_id) || [];
+    group.push(nested);
+    nestedBySubcategory.set(nested.subcategory_id, group);
+  }
+  category.subcategories = subcategories.map((subcategory) => ({
+    ...subcategory,
+    nested_subcategories: nestedBySubcategory.get(subcategory.id) || [],
+  }));
   return category;
 }
 

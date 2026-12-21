@@ -37,9 +37,19 @@ async function removeUnreferencedImages(imageUrls, operation) {
   return cleanupProductImages(unreferenced, operation);
 }
 
-async function validateRelationships(categoryId, subcategoryId) {
+async function validateRelationships(
+  categoryId,
+  subcategoryId,
+  nestedSubcategoryId = null,
+) {
   const category = await productRepository.getCategory(categoryId);
   if (!category) throw new AppError("Category not found.", 404);
+  if (nestedSubcategoryId && !subcategoryId) {
+    throw new AppError(
+      "A subcategory is required when assigning a nested subcategory.",
+      400,
+    );
+  }
   if (subcategoryId) {
     const subcategory = await productRepository.getSubcategory(
       subcategoryId,
@@ -51,6 +61,36 @@ async function validateRelationships(categoryId, subcategoryId) {
         400,
       );
     }
+  }
+  if (nestedSubcategoryId) {
+    const nested = await productRepository.getNestedSubcategory(
+      nestedSubcategoryId,
+      subcategoryId,
+    );
+    if (!nested) {
+      throw new AppError(
+        "Nested subcategory not found or does not belong to the selected subcategory.",
+        400,
+      );
+    }
+  }
+}
+
+// Storefront filter: reject a nested subcategory that is inactive or does not
+// belong to the selected subcategory/category instead of silently returning an
+// unrelated or empty list.
+async function validateNestedFilter(nestedId, subcategoryId, categoryId) {
+  if (!nestedId) return;
+  const match = await productRepository.getActiveNestedSubcategoryInScope(
+    nestedId,
+    subcategoryId,
+    categoryId,
+  );
+  if (!match) {
+    throw new AppError(
+      "Nested subcategory not found or does not belong to the selected subcategory.",
+      400,
+    );
   }
 }
 
@@ -261,6 +301,8 @@ async function listPublicProducts({
   subcategory,
   scope_category_id,
   scope_subcategory_id,
+  nested_subcategory_id,
+  scope_nested_subcategory_id,
   featured = false,
   q = null,
   available = null,
@@ -281,6 +323,15 @@ async function listPublicProducts({
     throw new AppError("Minimum price cannot be greater than maximum price.", 400);
   }
 
+  const nestedFilterId = scope_nested_subcategory_id || nested_subcategory_id;
+  if (nestedFilterId) {
+    await validateNestedFilter(
+      nestedFilterId,
+      scope_subcategory_id || subcategory_id,
+      scope_category_id || category_id,
+    );
+  }
+
   const repositoryOptions = {
     includeInactive: false,
     categoryId: category_id,
@@ -297,6 +348,12 @@ async function listPublicProducts({
   }
   if (scope_subcategory_id) {
     repositoryOptions.scopeSubcategoryId = scope_subcategory_id;
+  }
+  if (nested_subcategory_id) {
+    repositoryOptions.nestedSubcategoryId = nested_subcategory_id;
+  }
+  if (scope_nested_subcategory_id) {
+    repositoryOptions.scopeNestedSubcategoryId = scope_nested_subcategory_id;
   }
   if (category) repositoryOptions.categoryIds = category;
   if (subcategory) repositoryOptions.subcategoryIds = subcategory;
@@ -331,15 +388,25 @@ async function listPublicRelatedProducts(productId, limit = 4) {
   return result.products;
 }
 
-async function getPublicFilterOptions({ category_id, subcategory_id } = {}) {
+async function getPublicFilterOptions({
+  category_id,
+  subcategory_id,
+  nested_subcategory_id,
+} = {}) {
+  await validateNestedFilter(nested_subcategory_id, subcategory_id, category_id);
   return productRepository.getProductFilterFacets({
     categoryId: category_id,
     subcategoryId: subcategory_id,
+    nestedSubcategoryId: nested_subcategory_id,
   });
 }
 
 async function createProduct(data) {
-  await validateRelationships(data.category_id, data.subcategory_id);
+  await validateRelationships(
+    data.category_id,
+    data.subcategory_id,
+    data.nested_subcategory_id,
+  );
   validatePricing(data.price, data.original_price);
   validateProductWeight(data.weight, data.weight_unit);
   validateVariants(data.variants);
@@ -372,6 +439,7 @@ async function createProduct(data) {
     short_description: data.short_description || null,
     category_id: data.category_id,
     subcategory_id: data.subcategory_id || null,
+    nested_subcategory_id: data.nested_subcategory_id || null,
     price: data.price,
     original_price: data.original_price ?? null,
     weight: data.weight,
@@ -400,7 +468,23 @@ async function updateProduct(id, data, adminId = null) {
     data.subcategory_id !== undefined
       ? data.subcategory_id
       : existing.subcategory_id;
-  await validateRelationships(categoryId, subcategoryId);
+  // The nested subcategory always belongs to one subcategory. If the caller
+  // moves the product to another subcategory without choosing a nested one,
+  // the previous nested assignment no longer applies and is cleared.
+  let nestedSubcategoryId =
+    data.nested_subcategory_id !== undefined
+      ? data.nested_subcategory_id
+      : existing.nested_subcategory_id;
+  if (
+    data.nested_subcategory_id === undefined &&
+    (subcategoryId || null) !== (existing.subcategory_id || null)
+  ) {
+    nestedSubcategoryId = null;
+  }
+  await validateRelationships(categoryId, subcategoryId, nestedSubcategoryId);
+  if (nestedSubcategoryId !== existing.nested_subcategory_id) {
+    data = { ...data, nested_subcategory_id: nestedSubcategoryId };
+  }
 
   const price = data.price ?? existing.price;
   const originalPrice =
@@ -447,6 +531,7 @@ async function updateProduct(id, data, adminId = null) {
     "short_description",
     "category_id",
     "subcategory_id",
+    "nested_subcategory_id",
     "price",
     "original_price",
     "weight",

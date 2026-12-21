@@ -20,6 +20,38 @@ async function getSubcategory(id, categoryId) {
   return rows[0] || null;
 }
 
+async function getNestedSubcategory(id, subcategoryId) {
+  if (!id) return null;
+  const { rows } = await pool.query(
+    `SELECT id, name, slug, subcategory_id, active
+     FROM nested_subcategories
+     WHERE id = $1 AND subcategory_id = $2`,
+    [id, subcategoryId],
+  );
+  return rows[0] || null;
+}
+
+// Storefront filter validation: the nested subcategory must be active and sit
+// under the given subcategory, which in turn must sit under the given category.
+async function getActiveNestedSubcategoryInScope(
+  nestedSubcategoryId,
+  subcategoryId,
+  categoryId,
+) {
+  const { rows } = await pool.query(
+    `SELECT n.id
+     FROM nested_subcategories n
+     JOIN subcategories s ON s.id = n.subcategory_id
+     WHERE n.id = $1
+       AND n.subcategory_id = $2
+       AND s.category_id = $3
+       AND n.active = TRUE
+     LIMIT 1`,
+    [nestedSubcategoryId, subcategoryId, categoryId],
+  );
+  return rows[0] || null;
+}
+
 async function getProductBySlug(slug, excludeId = null) {
   const { rows } = await pool.query(
     `SELECT id FROM products
@@ -68,6 +100,7 @@ async function getProductRelations(id, availableStock = false) {
             p.short_description,
             p.category_id,
             p.subcategory_id,
+            p.nested_subcategory_id,
             p.price,
             p.original_price,
             p.weight,
@@ -100,10 +133,13 @@ async function getProductRelations(id, availableStock = false) {
             c.name AS category_name,
             c.slug AS category_slug,
             s.name AS subcategory_name,
-            s.slug AS subcategory_slug
+            s.slug AS subcategory_slug,
+            ns.name AS nested_subcategory_name,
+            ns.slug AS nested_subcategory_slug
      FROM products p
      JOIN categories c ON c.id = p.category_id
      LEFT JOIN subcategories s ON s.id = p.subcategory_id
+     LEFT JOIN nested_subcategories ns ON ns.id = p.nested_subcategory_id
      WHERE p.id = $1
      LIMIT 1`,
     [id, availableStock],
@@ -308,6 +344,8 @@ function buildProductListConditions({
   subcategoryIds = [],
   scopeCategoryId = null,
   scopeSubcategoryId = null,
+  nestedSubcategoryId = null,
+  scopeNestedSubcategoryId = null,
   featured = false,
   search = null,
   available = null,
@@ -348,6 +386,17 @@ function buildProductListConditions({
   if (subcategoryFilter.length) {
     conditions.push(
       `p.subcategory_id = ANY(${addParam(subcategoryFilter, "UUID[]")})`,
+    );
+  }
+
+  if (scopeNestedSubcategoryId) {
+    conditions.push(
+      `p.nested_subcategory_id = ${addParam(scopeNestedSubcategoryId, "UUID")}`,
+    );
+  }
+  if (nestedSubcategoryId) {
+    conditions.push(
+      `p.nested_subcategory_id = ${addParam(nestedSubcategoryId, "UUID")}`,
     );
   }
 
@@ -471,6 +520,7 @@ async function getAllProducts(options = {}) {
             p.short_description,
             p.category_id,
             p.subcategory_id,
+            p.nested_subcategory_id,
             p.price,
             p.original_price,
             p.weight,
@@ -493,6 +543,8 @@ async function getAllProducts(options = {}) {
             c.slug AS category_slug,
             s.name AS subcategory_name,
             s.slug AS subcategory_slug,
+            ns.name AS nested_subcategory_name,
+            ns.slug AS nested_subcategory_slug,
             COALESCE(
               (SELECT json_agg(img ORDER BY img.is_primary DESC, img.display_order ASC, img.created_at ASC)
                FROM (
@@ -530,6 +582,7 @@ async function getAllProducts(options = {}) {
      FROM products p
      JOIN categories c ON c.id = p.category_id
      LEFT JOIN subcategories s ON s.id = p.subcategory_id
+     LEFT JOIN nested_subcategories ns ON ns.id = p.nested_subcategory_id
      ${relatedTargetJoinSql}
      WHERE ${whereSql}
      ORDER BY ${orderBy}, p.id ASC
@@ -567,6 +620,7 @@ async function getAllProducts(options = {}) {
 async function getProductFilterFacets({
   categoryId = null,
   subcategoryId = null,
+  nestedSubcategoryId = null,
 } = {}) {
   const baseFrom = `FROM products p
     JOIN categories c ON c.id = p.category_id
@@ -580,6 +634,12 @@ async function getProductFilterFacets({
   if (subcategoryId) {
     scopeParams.push(subcategoryId);
     scopeConditions.push(`p.subcategory_id = $${scopeParams.length}::UUID`);
+  }
+  if (nestedSubcategoryId) {
+    scopeParams.push(nestedSubcategoryId);
+    scopeConditions.push(
+      `p.nested_subcategory_id = $${scopeParams.length}::UUID`,
+    );
   }
   const scopedWhere = scopeConditions.join("\n           AND ");
   const [priceResult, categoryResult, subcategoryResult, availabilityResult, badgeResult] =
@@ -689,6 +749,7 @@ function formatProduct(
     short_description: product.short_description,
     category_id: product.category_id,
     subcategory_id: product.subcategory_id,
+    nested_subcategory_id: product.nested_subcategory_id ?? null,
     category: {
       id: product.category_id,
       name: product.category_name,
@@ -699,6 +760,13 @@ function formatProduct(
           id: product.subcategory_id,
           name: product.subcategory_name,
           slug: product.subcategory_slug,
+        }
+      : null,
+    nested_subcategory: product.nested_subcategory_id
+      ? {
+          id: product.nested_subcategory_id,
+          name: product.nested_subcategory_name,
+          slug: product.nested_subcategory_slug,
         }
       : null,
     price: Number(product.price),
@@ -760,17 +828,18 @@ async function createProductWithChildren(fields, images, variants) {
     const productResult = await client.query(
       `INSERT INTO products (
          name, slug, sku, description, short_description,
-         category_id, subcategory_id, price, original_price, discount,
+         category_id, subcategory_id, nested_subcategory_id, price, original_price, discount,
          featured, popular, bestseller, is_new, sale, active, stock,
          weight, weight_unit, rapido_local_delivery_price, badges
        )
        VALUES (
-         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
        )
        RETURNING id`,
       [
         fields.name, fields.slug, fields.sku, fields.description,
         fields.short_description, fields.category_id, fields.subcategory_id,
+        fields.nested_subcategory_id ?? null,
         fields.price, fields.original_price, fields.discount,
         fields.featured, fields.popular, fields.bestseller, fields.is_new,
         fields.sale, fields.active, fields.stock, fields.weight,
@@ -855,6 +924,7 @@ async function updateProduct(id, fields, variants = undefined, adminId = null) {
     "short_description",
     "category_id",
     "subcategory_id",
+    "nested_subcategory_id",
     "price",
     "original_price",
     "weight",
@@ -1475,6 +1545,8 @@ module.exports = {
   setVariantImage,
   getCategory,
   getSubcategory,
+  getNestedSubcategory,
+  getActiveNestedSubcategoryInScope,
   getProductBySlug,
   getProductSkuOwner,
   getVariantSkuOwner,

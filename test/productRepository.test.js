@@ -213,8 +213,9 @@ test("creates products using the current catalog schema", async (t) => {
   assert.equal(created.name, product.name);
   assert.equal(created.weight, 750);
   assert.equal(created.weight_unit, "g");
-  assert.equal(insertedProductParams.length, 21);
-  assert.equal(insertedProductParams[19], 2.5);
+  assert.equal(insertedProductParams.length, 22);
+  assert.equal(insertedProductParams[20], 2.5);
+  assert.equal(insertedProductParams[6], null);
   assert.deepEqual(columns, [
     "name",
     "slug",
@@ -223,6 +224,7 @@ test("creates products using the current catalog schema", async (t) => {
     "short_description",
     "category_id",
     "subcategory_id",
+    "nested_subcategory_id",
     "price",
     "original_price",
     "discount",

@@ -13,6 +13,8 @@ const adminMiddleware = require("./middlewares/adminMiddleware");
 const categoryRoutes = require("./routes/categoryRoutes");
 const adminCategoryRoutes = require("./routes/adminCategoryRoutes");
 const adminSubcategoryRoutes = require("./routes/adminSubcategoryRoutes");
+const adminNestedSubcategoryRoutes = require("./routes/adminNestedSubcategoryRoutes");
+const nestedSubcategoryRoutes = require("./routes/nestedSubcategoryRoutes");
 const adminProductRoutes = require("./routes/adminProductRoutes");
 const adminInventoryRoutes = require("./routes/adminInventoryRoutes");
 const productRoutes = require("./routes/productRoutes");
@@ -98,7 +100,7 @@ app.use(cookieParser());
 app.use(morgan(env.nodeEnv === "production" ? "combined" : "dev"));
 
 const uploadFilePattern =
-  /^\/(?:banners|categories|instagram-reels|products|subcategories)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp|mp4|webm)$/i;
+  /^\/(?:banners|categories|instagram-reels|products|subcategories|nested-subcategories)\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpe?g|png|webp|mp4|webm)$/i;
 const uploadedImages = express.static(env.uploadDir, {
   dotfiles: "deny",
   fallthrough: true,
@@ -193,6 +195,7 @@ app.use("/api/admin/auth", adminAuthRoutes);
 app.use("/admin/auth", adminAuthRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/categories", categoryRoutes);
+app.use("/api/nested-subcategories", nestedSubcategoryRoutes);
 app.use("/api/products", productRoutes);
 app.use("/products", productRoutes);
 app.use("/api/banners", bannerRoutes);
@@ -238,6 +241,12 @@ app.use(
   authMiddleware,
   adminMiddleware,
   adminSubcategoryRoutes,
+);
+app.use(
+  "/api/admin/nested-subcategories",
+  authMiddleware,
+  adminMiddleware,
+  adminNestedSubcategoryRoutes,
 );
 app.use(
   "/api/admin/products",

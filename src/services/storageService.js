@@ -12,6 +12,7 @@ const UPLOAD_FOLDERS = new Set([
   "instagram-reels",
   "products",
   "subcategories",
+  "nested-subcategories",
 ]);
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -100,7 +101,7 @@ async function deleteImage(imageUrl, expectedFolder, filenamePattern = IMAGE_FIL
   if (!imageUrl.startsWith("/uploads/")) return;
 
   const match = imageUrl.match(
-    /^\/uploads\/(banners|categories|instagram-reels|products|subcategories)\/([^/]+)\/([^/]+)$/,
+    /^\/uploads\/(banners|categories|instagram-reels|products|subcategories|nested-subcategories)\/([^/]+)\/([^/]+)$/,
   );
   if (
     !match ||
@@ -187,6 +188,18 @@ function uploadSubcategoryImage({ subcategoryId, file }) {
   return uploadImage({ folder: "subcategories", entityId: subcategoryId, file });
 }
 
+function uploadNestedSubcategoryImage({ nestedSubcategoryId, file }) {
+  return uploadImage({
+    folder: "nested-subcategories",
+    entityId: nestedSubcategoryId,
+    file,
+  });
+}
+
+function deleteNestedSubcategoryImage(imageUrl) {
+  return deleteImage(imageUrl, "nested-subcategories");
+}
+
 function deleteCategoryImage(imageUrl) {
   return deleteImage(imageUrl, "categories");
 }
@@ -232,4 +245,6 @@ module.exports = {
   deleteReelVideo,
   uploadSubcategoryImage,
   deleteSubcategoryImage,
+  uploadNestedSubcategoryImage,
+  deleteNestedSubcategoryImage,
 };
