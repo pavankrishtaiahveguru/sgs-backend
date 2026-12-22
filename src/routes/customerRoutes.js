@@ -3,6 +3,7 @@ const validate = require("../middlewares/validateMiddleware");
 const customerController = require("../controllers/customerController");
 const invoiceController = require("../controllers/invoiceController");
 const dtdcController = require("../controllers/dtdcController");
+const returnController = require("../controllers/returnController");
 const {
   customerProfileSchema,
   customerAddressSchema,
@@ -17,6 +18,8 @@ router.get("/orders", customerController.getOwnOrders);
 router.get("/orders/:id/invoice", invoiceController.downloadCustomer);
 router.get("/orders/:id", customerController.getOrderById);
 router.get("/orders/:id/dtdc/label", dtdcController.downloadCustomerLabel);
+router.get("/returns", returnController.mine);
+router.get("/returns/:id", returnController.mineById);
 router.get("/addresses", customerController.getAddresses);
 router.post("/addresses", validate(customerAddressSchema), customerController.createAddress);
 router.patch("/addresses/:id", validate(customerAddressUpdateSchema), customerController.updateAddress);

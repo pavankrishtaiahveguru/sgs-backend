@@ -651,6 +651,14 @@ function registerTests() {
     assert.deepEqual(events.map((e) => e.provider_status_code), ["BKD", "PCUP", "OUTDLV", "NONDLV"]);
     assert.equal(events[3].normalized_status, null);
     assert.equal(events[3].is_exception, true);
+    // A booking alone is not a handover: Booked advances nothing, Picked Up ships.
+    assert.equal(events[0].normalized_status, null);
+    assert.equal(events[1].normalized_status, "SHIPPED");
+    const dtdcHistory = (await pool.query(
+      "SELECT status FROM order_status_history WHERE order_id = $1 AND source = 'DTDC' ORDER BY event_timestamp",
+      [order.id],
+    )).rows.map((row) => row.status);
+    assert.deepEqual(dtdcHistory, ["SHIPPED", "OUT_FOR_DELIVERY"]);
     // 28-05-2025 19:43 IST
     assert.equal(events[2].event_timestamp.toISOString(), "2025-05-28T14:13:00.000Z");
     // re-running imports nothing new (idempotent)

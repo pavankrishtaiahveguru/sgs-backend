@@ -202,15 +202,52 @@ function registerTests() {
   test("checkout weight: packaging, volumetric divisor and rounding come from configuration", async () => {
     const boxed = await makeProduct("Boxed", { weight: 150, dims: [30, 20, 10] });
     const items = [{ slug: boxed.slug, quantity: 1 }];
-    assert.equal((await delhiveryAt(items, 150)).available, true); // no divisor configured
-    env.shippingPackagingWeightGrams = "50";
-    assert.equal((await delhiveryAt(items, 200)).available, true);
-    env.shippingPackagingWeightGrams = undefined;
+    // Dimensions are known but no divisor is configured: no quote on actual weight.
+    const noDivisor = await orderService.buildQuote(
+      null,
+      { items, address },
+      pool,
+      { requireDeliveryService: false },
+    );
+    const noDivisorOption = noDivisor.deliveryOptions.find((entry) => entry.service === "DELHIVERY_SURFACE");
+    assert.equal(noDivisorOption.available, false);
+    assert.match(noDivisorOption.reason, /volumetric divisor is not configured/);
     env.delhiveryVolumetricDivisor = "5000";
+    env.shippingPackagingWeightGrams = "50";
+    assert.equal((await delhiveryAt(items, 1200)).available, true); // volumetric 1200 > actual 200
+    env.shippingPackagingWeightGrams = undefined;
     assert.equal((await delhiveryAt(items, 1200)).available, true);
     assert.equal((await delhiveryAt(items, 150)).available, false);
     env.delhiveryWeightRoundingGrams = "500";
     assert.equal((await delhiveryAt(items, 1500)).available, true);
+  });
+
+  test("product retrieval returns variant shipping fields as numbers and null for inheriting variants", async () => {
+    const productRepository = require("../../src/repositories/productRepository");
+    const product = await makeProduct("Retrieval", {
+      weight: 1.5,
+      unit: "kg",
+      dims: [30, 20, 10],
+      variants: [
+        { name: "Own", weight: 400, unit: "g", dims: [10.5, 10, 5] },
+        { name: "Inherit" },
+      ],
+    });
+    const loaded = await productRepository.getProductById(product.id, { includeAdminFields: true });
+    assert.deepEqual(
+      [loaded.weight, loaded.weight_unit, loaded.package_length_cm],
+      [1.5, "kg", 30],
+    );
+    const own = loaded.variants.find((variant) => variant.variant_name === "Own");
+    const inherit = loaded.variants.find((variant) => variant.variant_name === "Inherit");
+    assert.deepEqual(
+      [own.weight, own.weight_unit, own.package_length_cm, own.package_width_cm, own.package_height_cm],
+      [400, "g", 10.5, 10, 5],
+    );
+    assert.deepEqual(
+      [inherit.weight, inherit.weight_unit, inherit.package_length_cm, inherit.package_width_cm, inherit.package_height_cm],
+      [null, null, null, null, null],
+    );
   });
 
   test("a missing product weight makes Delhivery unavailable and names the product", async () => {

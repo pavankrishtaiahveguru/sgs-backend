@@ -3,11 +3,14 @@ const { env, validateEnvironment } = require("./config/env");
 const pool = require("./config/database");
 const orderService = require("./services/orderService");
 const storageService = require("./services/storageService");
+const notificationService = require("./services/notificationService");
 
 validateEnvironment();
 
 let expirationJobRunning = false;
 let reservationCleanupTimer;
+let notificationTimer;
+let notificationJobRunning = false;
 let server;
 
 async function startServer() {
@@ -29,6 +32,18 @@ async function startServer() {
     }
   }, 60_000);
   reservationCleanupTimer.unref();
+  notificationTimer = setInterval(async () => {
+    if (notificationJobRunning) return;
+    notificationJobRunning = true;
+    try {
+      await notificationService.processDue();
+    } catch (error) {
+      console.error("Email notification queue run failed.", { errorCode: error.code || "QUEUE_FAILURE" });
+    } finally {
+      notificationJobRunning = false;
+    }
+  }, 30_000);
+  notificationTimer.unref();
 }
 
 startServer().catch((error) => {
@@ -41,6 +56,7 @@ startServer().catch((error) => {
 function shutdown(signal) {
   console.info(`${signal} received; shutting down API.`);
   clearInterval(reservationCleanupTimer);
+  clearInterval(notificationTimer);
   if (!server) return;
   server.close(async (error) => {
     try {

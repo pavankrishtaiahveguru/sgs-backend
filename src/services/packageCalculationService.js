@@ -139,6 +139,18 @@ function chargeableWeight(pkg, carrier, config = env) {
   let volumetricGrams = null;
   let status;
   if (!divisor) {
+    // Known dimensions mean the courier will weigh the parcel volumetrically.
+    // Without the courier's divisor that charge cannot be calculated, and
+    // quoting on actual weight alone would under-price the shipment.
+    if (pkg.dimensions) {
+      return {
+        available: false,
+        reason: "VOLUMETRIC_DIVISOR_NOT_CONFIGURED",
+        carrier,
+        actualGrams: pkg.actualGrams,
+        volumetricStatus: VOLUMETRIC_STATUS.DIVISOR_NOT_CONFIGURED,
+      };
+    }
     status = VOLUMETRIC_STATUS.DIVISOR_NOT_CONFIGURED;
   } else if (!pkg.dimensions) {
     status = VOLUMETRIC_STATUS.DIMENSIONS_UNKNOWN;

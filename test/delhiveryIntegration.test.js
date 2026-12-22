@@ -479,3 +479,33 @@ test("does not include the configured API token in carrier error details", async
       !error.message.includes("secret-token-value"),
   );
 });
+
+test("manifest sends only the stored actual weight and no undocumented dimension fields", () => {
+  const prepared = prepareManifestPayload({
+    order_number: "SGS-ACTUAL-WEIGHT",
+    total_amount: "500.00",
+    payment_method: "upi",
+    customer_name: "Test Customer",
+    customer_mobile: "9876543210",
+    shipping_address: {
+      address_line_1: "10 Test Street",
+      city: "Mumbai",
+      state: "Maharashtra",
+      postal_code: "400001",
+      country: "India",
+    },
+    items: [{ product_name: "Test Product", variant_name: null, quantity: 1 }],
+    package_weight_grams: "750.000",
+    package_length_cm: 40,
+    package_width_cm: 30,
+    package_height_cm: 20,
+  }, "Main Pickup");
+  const shipment = prepared.payload.shipments[0];
+  assert.equal(shipment.weight, 750);
+  assert.equal(shipment.shipping_mode, "Surface");
+  // The documentation available to this project does not establish dimension
+  // or chargeable-weight fields on the manifest, so none may be invented.
+  for (const key of Object.keys(shipment)) {
+    assert.doesNotMatch(key, /length|width|height|breadth|dimension|chargeable|volumetric/i);
+  }
+});

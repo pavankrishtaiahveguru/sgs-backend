@@ -699,3 +699,20 @@ test("diagnostic payload masking redacts DTDC secrets and personal fields", () =
   const serialized = JSON.stringify(sanitized);
   assert.doesNotMatch(serialized, /booking-secret|tracking-secret|login-secret|9876543210|Carrier Road/);
 });
+
+test("DTDC booked/manifest scans do not advance to Shipped; pickup, transit and delivery do", () => {
+  const map = (code, action) =>
+    mapTrackingEvent({ strCode: code, strAction: action, strActionDate: "14122026", strActionTime: "1030" }, null);
+  assert.equal(map("BKD", "Booked").normalizedStatus, null);
+  assert.equal(map("", "Consignment Booked").normalizedStatus, null);
+  assert.equal(map("", "Manifested").normalizedStatus, null);
+  assert.equal(map("PCUP", "Picked Up").normalizedStatus, "SHIPPED");
+  assert.equal(map("", "In Transit").normalizedStatus, "SHIPPED");
+  assert.equal(map("OUTDLV", "Out For Delivery").normalizedStatus, "OUT_FOR_DELIVERY");
+  assert.equal(map("DLV", "Delivered").normalizedStatus, "DELIVERED");
+  for (const text of ["Not Delivered", "Undelivered", "Delivery Attempted", "RTO Initiated", "Returned to Origin"]) {
+    const event = map("", text);
+    assert.equal(event.normalizedStatus, null, text);
+    assert.equal(event.isException, true, text);
+  }
+});

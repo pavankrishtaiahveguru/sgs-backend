@@ -575,6 +575,10 @@ async function buildQuote(
   const delhiveryChargeableGrams = delhiveryWeight.available
     ? delhiveryWeight.chargeableGrams
     : null;
+  const delhiveryWeightUnavailableReason =
+    delhiveryWeight.reason === "VOLUMETRIC_DIVISOR_NOT_CONFIGURED"
+      ? "Delhivery volumetric weight cannot be calculated: the Delhivery volumetric divisor is not configured."
+      : null;
   const dtdcServices = await quoteDtdcServices({
     originPincode: env.dtdcOriginPincode,
     destinationPincode: address.postal_code,
@@ -603,7 +607,13 @@ async function buildQuote(
     rapidoService.amount = paiseToRupees(rapidoShippingPaise);
   }
   let delhiveryQuote;
-  if (preparedDelhiveryQuote === undefined) {
+  if (delhiveryWeightUnavailableReason) {
+    delhiveryQuote = {
+      available: false,
+      amount: null,
+      reason: delhiveryWeightUnavailableReason,
+    };
+  } else if (preparedDelhiveryQuote === undefined) {
     delhiveryQuote = await quoteDelhivery({
       destinationPincode: address.postal_code,
       totalWeightGrams: delhiveryChargeableGrams,
@@ -699,6 +709,7 @@ async function buildQuote(
     quoteExpiresAt,
     shipmentWeightGrams: totalWeightGrams,
     chargeableWeightGrams: delhiveryChargeableGrams,
+    chargeableWeightBasis: delhiveryWeight.volumetricStatus || null,
     dtdcServices,
     subtotalPaise,
     discountPaise,
@@ -1168,6 +1179,9 @@ async function handleWebhook(rawBody, signature) {
   }
   if (!event || typeof event !== "object" || Array.isArray(event)) {
     throw new AppError("Invalid Razorpay webhook payload.", 400);
+  }
+  if (["refund.processed", "refund.failed", "refund.created"].includes(event.event)) {
+    return require("./returnService").handleRefundWebhook(event);
   }
   if (!["payment.failed", "payment.captured"].includes(event.event)) {
     return { handled: false };

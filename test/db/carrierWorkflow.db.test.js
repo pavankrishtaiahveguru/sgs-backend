@@ -721,6 +721,75 @@ function registerTests() {
     }
   });
 
+  test("Rapido failed delivery is an audited exception, idempotent, and never a milestone", async () => {
+    const order = await rapido();
+    await orderRepository.markOrderProcessing(order.id, fx.adminId, "start preparing");
+    // Not yet out for delivery: a failed attempt cannot be recorded.
+    await assert.rejects(
+      orderRepository.recordRapidoDeliveryFailed(order.id, fx.adminId, "customer unreachable"),
+      (error) => error.statusCode === 409,
+    );
+    await orderRepository.markRapidoLocalStatus(order.id, fx.adminId, "SHIPPED", "handed to rider");
+    await orderRepository.markRapidoLocalStatus(order.id, fx.adminId, "OUT_FOR_DELIVERY", "rider on the way");
+    await Promise.all([
+      orderRepository.recordRapidoDeliveryFailed(order.id, fx.adminId, "customer unreachable"),
+      orderRepository.recordRapidoDeliveryFailed(order.id, fx.adminId, "customer unreachable"),
+    ]);
+    await orderRepository.recordRapidoDeliveryFailed(order.id, fx.adminId, "customer unreachable");
+    const failures = (
+      await pool.query(
+        `SELECT status, actor_id, reason FROM order_status_history
+         WHERE order_id = $1 AND metadata->>'event_type' = 'DELIVERY_FAILED'`,
+        [order.id],
+      )
+    ).rows;
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].status, "OUT_FOR_DELIVERY");
+    assert.equal(failures[0].actor_id, fx.adminId);
+    // The order is still Out for Delivery, never Delivered or Cancelled.
+    assert.equal(
+      (await one("SELECT shipping_status FROM orders WHERE id = $1", [order.id])).shipping_status,
+      "OUT_FOR_DELIVERY",
+    );
+    const details = await orderTrackingRepository.getTrackingDetails(order.id);
+    assert.ok(details.timeline.some((entry) => entry.event_type === "DELIVERY_FAILED"));
+    assert.ok(details.timeline.every((entry) => !("reason" in entry)));
+    // A later successful delivery is still possible, and a Delhivery order refuses it.
+    await orderRepository.markRapidoLocalStatus(order.id, fx.adminId, "DELIVERED", "customer received");
+    await assert.rejects(
+      orderRepository.recordRapidoDeliveryFailed(order.id, fx.adminId, "after delivery"),
+      (error) => error.statusCode === 409,
+    );
+  });
+
+  test("a customer can read tracking only for their own order; carrier tokens never appear", async () => {
+    const customerService = require("../../src/services/customerService");
+    const order = await rapido();
+    await orderRepository.markOrderProcessing(order.id, fx.adminId, "start preparing");
+    const own = await customerService.getOwnOrder(fx.userId, order.id);
+    assert.equal(own.id, order.id);
+    assert.ok(Array.isArray(own.timeline));
+    assert.equal(own.shipment, null);
+    // Another customer, and an unknown id, see nothing.
+    const otherId = (
+      await one(
+        "INSERT INTO users (name, email, mobile) VALUES ('Other', $1, $2) RETURNING id",
+        [`other-${sfx}@example.test`, `8${String(Math.floor(Math.random() * 1e9)).padStart(9, "0")}`],
+      )
+    ).id;
+    await assert.rejects(customerService.getOwnOrder(otherId, order.id), (error) => error.statusCode === 404);
+    await assert.rejects(
+      customerService.getOwnOrder(fx.userId, "00000000-0000-4000-8000-000000000000"),
+      (error) => error.statusCode === 404,
+    );
+    // Customer-facing tracking carries no internal reasons, actors or provider secrets.
+    const serialized = JSON.stringify(own);
+    for (const key of ["actor_id", "access_token", "x-access-token", "password"]) {
+      assert.ok(!serialized.includes(key), key);
+    }
+    for (const entry of own.timeline) assert.equal("reason" in entry, false);
+  });
+
   test("manual delivery progress is refused for non-Rapido, unpaid and cancelled orders", async () => {
     // Non-Rapido orders are already PROCESSING and paid, so only the carrier
     // rule can be what refuses them.

@@ -1,6 +1,7 @@
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
 const { resolveOrderCarrier } = require("../utils/orderCarrier");
+const notifications = require("../services/notificationService");
 
 async function insertOrderStatusHistory({
   orderId,
@@ -33,6 +34,9 @@ async function insertOrderStatusHistory({
       JSON.stringify(metadata),
     ],
   );
+  if (rows[0]) {
+    await notifications.onOrderStatus(client, { orderId, status, source, sourceKey, metadata });
+  }
   return rows[0] || null;
 }
 
@@ -51,6 +55,7 @@ async function getGuestOrderById(orderId, tokenHash) {
     `SELECT o.id, o.order_number, o.guest_name, o.guest_mobile,
             o.subtotal, o.discount, o.shipping_amount, o.tax_amount,
             o.total_amount, o.payment_status, o.shipping_status,
+            o.shipping_carrier, o.shipping_service_name,
             o.tracking_number, o.shipping_address, o.created_at, o.updated_at,
             COALESCE(
               json_agg(
@@ -1232,6 +1237,7 @@ async function markPaymentFailed(paymentId, method, failureCode, client) {
      WHERE id = $1 AND status IN ('PENDING', 'AUTHORIZED')`,
     [paymentId, method, failureCode || null],
   );
+  await notifications.onPaymentFailed(client, { paymentId });
 }
 
 async function recordManualRefund(orderId, paymentId, refundId, client) {
@@ -1613,8 +1619,7 @@ async function markOrderProcessing(orderId, adminId, reason) {
       return null;
     }
     if (order.shipping_status === "PROCESSING") {
-      await client.query("COMMIT");
-      return order;
+      throw new AppError("This order is already marked as processing.", 409);
     }
     if (order.payment_status !== "PAID" || order.shipping_status !== "CONFIRMED") {
       throw new AppError("Only a paid, confirmed order can be marked as processing.", 409);
@@ -1732,7 +1737,69 @@ async function markRapidoLocalStatus(orderId, adminId, status, reason) {
   }
 }
 
+// A failed local delivery attempt is an exception, not a milestone: the order
+// stays Out for Delivery and an ADMIN history entry is recorded for it.
+async function recordRapidoDeliveryFailed(orderId, adminId, reason) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const order = await lockOrder(orderId, client);
+    if (!order) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+    if (
+      resolveOrderCarrier(order) !== "RAPIDO" ||
+      order.delivery_method !== "LOCAL_MANUAL"
+    ) {
+      throw new AppError(
+        "Manual delivery updates are only available for Rapido Local orders.",
+        409,
+      );
+    }
+    if (order.payment_status !== "PAID" || order.shipping_status !== "OUT_FOR_DELIVERY") {
+      throw new AppError(
+        "A failed delivery can only be recorded for a paid order that is out for delivery.",
+        409,
+      );
+    }
+    const { rows: latest } = await client.query(
+      `SELECT metadata->>'event_type' AS event_type
+       FROM order_status_history
+       WHERE order_id = $1
+       ORDER BY event_timestamp DESC, created_at DESC
+       LIMIT 1`,
+      [orderId],
+    );
+    if (latest[0]?.event_type !== "DELIVERY_FAILED") {
+      const { rows: counted } = await client.query(
+        `SELECT COUNT(*)::INTEGER AS attempts FROM order_status_history
+         WHERE order_id = $1 AND metadata->>'event_type' = 'DELIVERY_FAILED'`,
+        [orderId],
+      );
+      await insertOrderStatusHistory({
+        orderId,
+        status: "OUT_FOR_DELIVERY",
+        source: "ADMIN",
+        description: "Delivery attempt failed.",
+        actorId: adminId,
+        reason,
+        sourceKey: `admin-rapido-delivery-failed:${orderId}:${counted[0].attempts + 1}`,
+        metadata: { delivery_method: "LOCAL_MANUAL", event_type: "DELIVERY_FAILED" },
+      }, client);
+    }
+    await client.query("COMMIT");
+    return order;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
+  recordRapidoDeliveryFailed,
   markRapidoLocalStatus,
   insertOrderStatusHistory,
   getAddressById,
@@ -1753,6 +1820,8 @@ module.exports = {
   isGuestOrderTokenRevoked,
   createOrderItems,
   reserveInventory,
+  getReservations,
+  commitReservedInventory,
   reserveCouponUsage,
   createPaymentAttempt,
   getLatestPaymentAttempt,

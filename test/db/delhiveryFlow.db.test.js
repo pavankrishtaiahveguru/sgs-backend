@@ -335,6 +335,56 @@ function registerTests() {
     assert.equal(await count(), before);
   });
 
+  test("Scan Push: out-of-order, failed-delivery, unknown-AWB and invalid payloads never mislead the timeline", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    const { awb } = await delhiveryService.createOrderShipment(order.id, bookingClient());
+    const scan = (status, type, minute, target = awb) => ({
+      Shipment: { AWB: target, Status: { Status: status, StatusType: type, StatusDateTime: `2026-12-10T10:${minute}:00` } },
+    });
+    const orderStatus = async () =>
+      (await one("SELECT shipping_status FROM orders WHERE id=$1", [order.id])).shipping_status;
+    const shipment = () =>
+      one("SELECT latest_status, latest_event_timestamp FROM order_shipments WHERE order_id=$1", [order.id]);
+
+    // Newer event first, then an older one: no downgrade, latest update untouched.
+    await delhiveryService.processScanPush(scan("Dispatched", "UD", "30"));
+    assert.equal(await orderStatus(), "OUT_FOR_DELIVERY");
+    await delhiveryService.processScanPush(scan("In Transit", "UD", "10"));
+    assert.equal(await orderStatus(), "OUT_FOR_DELIVERY");
+    assert.equal((await shipment()).latest_status, "Dispatched");
+    // The older event is still stored as history.
+    assert.equal(
+      Number((await one("SELECT COUNT(*) AS n FROM shipment_tracking_events WHERE order_id=$1", [order.id])).n),
+      2,
+    );
+
+    // A failed delivery attempt is an exception and never Delivered.
+    await delhiveryService.processScanPush(scan("Undelivered", "UD", "40"));
+    assert.equal(await orderStatus(), "OUT_FOR_DELIVERY");
+    const failed = await one(
+      "SELECT is_exception, normalized_status FROM shipment_tracking_events WHERE order_id=$1 AND delhivery_status='Undelivered'",
+      [order.id],
+    );
+    assert.deepEqual(failed, { is_exception: true, normalized_status: null });
+
+    // Unknown AWB is quarantined, not attached to any order; replay is a duplicate.
+    const unknown = await delhiveryService.processScanPush(scan("Delivered", "DL", "50", "UNKNOWN-AWB-9"));
+    assert.equal(unknown.quarantined, true);
+    assert.equal((await delhiveryService.processScanPush(scan("Delivered", "DL", "50", "UNKNOWN-AWB-9"))).duplicate, true);
+    assert.equal(await orderStatus(), "OUT_FOR_DELIVERY");
+
+    // Malformed payloads are rejected without touching the order.
+    for (const bad of [null, {}, { Shipment: {} }, scan("Delivered", "DL", "99"), scan("", "DL", "10")]) {
+      await assert.rejects(delhiveryService.processScanPush(bad), (e) => e.statusCode === 400);
+    }
+    assert.equal(await orderStatus(), "OUT_FOR_DELIVERY");
+
+    // Only the explicit Delivered scan completes the order.
+    await delhiveryService.processScanPush(scan("Delivered", "DL", "55"));
+    assert.equal(await orderStatus(), "DELIVERED");
+  });
+
   test("manual tracking refresh and cancellation are not implemented, and say so", async () => {
     const { order } = await placedOrder();
     await markPaid(order.id);

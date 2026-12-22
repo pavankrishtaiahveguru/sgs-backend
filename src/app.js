@@ -6,6 +6,10 @@ const helmet = require("helmet");
 const morgan = require("morgan");
 const { env, getDelhiveryStatus } = require("./config/env");
 const pool = require("./config/database");
+const returnRoutes = require("./routes/returnRoutes");
+const adminReturnRoutes = require("./routes/adminReturnRoutes");
+const adminNotificationRoutes = require("./routes/adminNotificationRoutes");
+const notificationController = require("./controllers/notificationController");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
 const authMiddleware = require("./middlewares/authMiddleware");
@@ -163,6 +167,7 @@ async function healthHandler(request, response) {
 app.get("/api/health", healthHandler);
 app.get("/health", healthHandler);
 
+app.use("/api/returns", returnRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/auth", authRoutes);
 app.use("/api/guest", guestRoutes);
@@ -260,6 +265,10 @@ app.use(
   adminMiddleware,
   adminInventoryRoutes,
 );
+app.use("/api/admin/returns", authMiddleware, adminMiddleware, adminReturnRoutes);
+app.use("/api/admin/notifications", authMiddleware, adminMiddleware, adminNotificationRoutes);
+app.get("/api/internal/notifications/process", notificationController.cron);
+app.post("/api/internal/notifications/process", notificationController.cron);
 app.use("/api/admin/orders", authMiddleware, adminMiddleware, adminOrderRoutes);
 app.use(
   "/api/admin/dashboard",

@@ -320,6 +320,7 @@ test("admin status endpoint routes manual delivery statuses and rejects unsuppor
       response,
       (error) => { outcome = { error }; },
     );
+    for (let i = 0; i < 200 && !outcome; i += 1) await new Promise((resolve) => setImmediate(resolve));
     return outcome;
   };
   await withPatched(
@@ -327,13 +328,14 @@ test("admin status endpoint routes manual delivery statuses and rejects unsuppor
     {
       markOrderProcessing: async (...args) => { calls.push(["processing", ...args]); return { id: "order-1" }; },
       markRapidoLocalStatus: async (...args) => { calls.push(["rapido", ...args]); return { id: "order-1" }; },
+      getAllOrders: async () => [{ id: "order-1" }],
     },
-    async () => {
+    () => withPatched(orderTrackingRepository, { getTrackingDetails: async () => ({ timeline: [] }) }, async () => {
       assert.ok((await run({ shipping_status: "processing", reason: "start packing" })).payload);
       assert.ok((await run({ shipping_status: "DELIVERED", reason: "delivered by rider" })).payload);
       assert.equal((await run({ shipping_status: "CANCELLED", reason: "not allowed here" })).error.statusCode, 400);
       assert.equal((await run({ shipping_status: "DELIVERED", reason: "no" })).error.statusCode, 400);
-    },
+    }),
   );
   assert.deepEqual(calls.map((call) => call[0]), ["processing", "rapido"]);
 });

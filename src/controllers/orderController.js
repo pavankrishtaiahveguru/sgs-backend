@@ -10,21 +10,43 @@ const list = asyncHandler(async (_request, response) => {
   success(response, "Orders fetched successfully.", { orders });
 });
 
-const getById = asyncHandler(async (request, response) => {
+async function loadAdminDetail(orderId) {
   const orders = await orderRepository.getAllOrders();
-  const order = orders.find((item) => item.id === request.params.id);
-  if (!order) throw new AppError("Order not found.", 404);
+  const order = orders.find((item) => item.id === orderId);
+  if (!order) return null;
   const tracking = await orderTrackingRepository.getTrackingDetails(order.id, {
     admin: true,
   });
-  success(response, "Order fetched successfully.", {
-    order: { ...order, ...tracking },
-  });
+  return { ...order, ...tracking };
+}
+
+const getById = asyncHandler(async (request, response) => {
+  const order = await loadAdminDetail(request.params.id);
+  if (!order) throw new AppError("Order not found.", 404);
+  success(response, "Order fetched successfully.", { order });
 });
 
 const MANUAL_DELIVERY_STATUSES = ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"];
 
 const updateStatus = asyncHandler(async (request, response) => {
+  if (request.body.delivery_event !== undefined) {
+    if (request.body.delivery_event !== "DELIVERY_FAILED") {
+      throw new AppError("Unsupported delivery event.", 400);
+    }
+    const failureReason = typeof request.body.reason === "string"
+      ? request.body.reason.trim()
+      : "";
+    if (failureReason.length < 5 || failureReason.length > 500) {
+      throw new AppError("Provide a reason between 5 and 500 characters.", 400);
+    }
+    const failed = await orderRepository.recordRapidoDeliveryFailed(
+      request.params.id,
+      request.admin.id,
+      failureReason,
+    );
+    if (!failed) throw new AppError("Order not found.", 404);
+    return success(response, "Failed delivery recorded.", { order: failed });
+  }
   const status = String(request.body.shipping_status || "").toUpperCase();
   const isManualDeliveryStatus = MANUAL_DELIVERY_STATUSES.includes(status);
   if (status !== "PROCESSING" && !isManualDeliveryStatus) {
@@ -52,7 +74,10 @@ const updateStatus = asyncHandler(async (request, response) => {
         reason,
       );
   if (!order) throw new AppError("Order not found.", 404);
-  success(response, "Order status updated successfully.", { order });
+  // Return the same detail shape as GET /:id so the admin UI can render the
+  // persisted state straight from this response.
+  const detail = await loadAdminDetail(request.params.id);
+  success(response, "Order status updated successfully.", { order: detail || order });
 });
 
 const recordRefund = asyncHandler(async (request, response) => {

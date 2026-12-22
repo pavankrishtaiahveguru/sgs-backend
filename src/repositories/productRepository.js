@@ -856,6 +856,12 @@ function formatProduct(
     // Reserved quantities are only meaningful to administrators.
     variants: variants.map(({ reserved_stock: reservedStock, ...variant }) => ({
       ...variant,
+      // Always numbers (or null), exactly like the parent product's fields.
+      weight: toNumberOrNull(variant.weight),
+      weight_unit: variant.weight_unit ?? null,
+      package_length_cm: toNumberOrNull(variant.package_length_cm),
+      package_width_cm: toNumberOrNull(variant.package_width_cm),
+      package_height_cm: toNumberOrNull(variant.package_height_cm),
       ...(includeAdminFields && reservedStock !== undefined
         ? { reserved_stock: Number(reservedStock) }
         : {}),

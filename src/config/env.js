@@ -40,6 +40,16 @@ const env = {
   smtpUser: process.env.SMTP_USER,
   smtpPassword: process.env.SMTP_PASSWORD,
   smtpFrom: process.env.SMTP_FROM,
+  // Transactional email reuses the SMTP_* settings above (same transporter as OTP).
+  // Optional: ADMIN_NOTIFICATION_EMAIL (falls back to ADMIN_EMAIL).
+  adminNotificationEmail: process.env.ADMIN_NOTIFICATION_EMAIL,
+  storeSupportEmail: process.env.STORE_SUPPORT_EMAIL || "info@shringargeneralstore.com",
+  storeSupportPhone: process.env.STORE_SUPPORT_PHONE || "+91 97394 38339",
+  notificationCronSecret: process.env.NOTIFICATION_CRON_SECRET,
+  // Delhivery's "Dispatched" scan is unverified as Out for Delivery, so it sends
+  // no email unless this is explicitly enabled.
+  delhiveryDispatchedEmailsOutForDelivery:
+    process.env.DELHIVERY_DISPATCHED_IS_OUT_FOR_DELIVERY === "true",
   devOtpEnabled:
     process.env.NODE_ENV === "development" &&
     process.env.DEV_OTP_ENABLED === "true",

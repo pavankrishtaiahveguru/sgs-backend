@@ -2,6 +2,7 @@ const pool = require("../config/database");
 const AppError = require("../utils/appError");
 const { assertOrderCarrier, resolveOrderCarrier } = require("../utils/orderCarrier");
 const { insertOrderStatusHistory } = require("./orderRepository");
+const notifications = require("../services/notificationService");
 
 const statusRank = {
   PENDING: -1,
@@ -16,7 +17,8 @@ const statusRank = {
 async function getTrackingDetails(orderId, { admin = false } = {}) {
   const [timelineResult, shipmentResult, eventsResult] = await Promise.all([
     pool.query(
-      `SELECT id, status, source, description, reason, actor_id, event_timestamp
+      `SELECT id, status, source, description, reason, actor_id, event_timestamp,
+              metadata->>'event_type' AS event_type
        FROM order_status_history
        WHERE order_id = $1
        ORDER BY event_timestamp, created_at`,
@@ -70,6 +72,10 @@ async function getTrackingDetails(orderId, { admin = false } = {}) {
     }
   }
   if (shipment && !admin) {
+    // The stored label path is a server file location: customers only learn
+    // whether a label exists.
+    shipment.has_label = Boolean(shipment.label_file_path);
+    delete shipment.label_file_path;
     delete shipment.last_error;
     delete shipment.external_order_reference;
     delete shipment.shipment_reference;
@@ -610,6 +616,18 @@ async function applyTrackingEvent(event) {
       return { matched: true, duplicate: true, status: shipment.shipping_status };
     }
 
+    if (event.isException) {
+      await notifications.onTrackingException(client, {
+        orderId: shipment.order_id,
+        shipmentId: shipment.id,
+        eventId: insertedRows[0].id,
+        statusType: event.statusType,
+        status: event.status,
+        message: event.customerMessage,
+        eventTimestamp: event.eventTimestamp,
+      });
+    }
+
     await client.query(
       `UPDATE order_shipments
        SET latest_status_type = $2,
@@ -668,6 +686,13 @@ async function applyTrackingEvent(event) {
           JSON.stringify({ status_type: event.statusType, event_code: event.eventCode }),
         ],
       );
+      await notifications.onOrderStatus(client, {
+        orderId: shipment.order_id,
+        status: orderStatus,
+        source: "DELHIVERY",
+        sourceKey: `delhivery:${event.fingerprint}`,
+        metadata: {},
+      });
     }
 
     if (
@@ -737,8 +762,8 @@ async function applyDtdcTracking({ orderId, shipmentId, awb, events, summary }) 
       );
       orderStatus = status;
     };
-    const addHistory = (event) =>
-      client.query(
+    const addHistory = async (event) => {
+      await client.query(
         `INSERT INTO order_status_history (
            order_id, status, source, description, event_timestamp,
            source_key, metadata
@@ -753,6 +778,14 @@ async function applyDtdcTracking({ orderId, shipmentId, awb, events, summary }) 
           JSON.stringify({ status_code: event.code, action: event.action }),
         ],
       );
+      await notifications.onOrderStatus(client, {
+        orderId,
+        status: event.normalizedStatus,
+        source: "DTDC",
+        sourceKey: `dtdc:${event.fingerprint}`,
+        metadata: {},
+      });
+    };
 
     let imported = 0;
     for (const event of events) {
@@ -789,6 +822,17 @@ async function applyDtdcTracking({ orderId, shipmentId, awb, events, summary }) 
       );
       if (!rows[0]) continue;
       imported += 1;
+      if (event.isException) {
+        await notifications.onTrackingException(client, {
+          orderId,
+          shipmentId,
+          eventId: rows[0].id,
+          statusType: null,
+          status: event.action,
+          message: event.customerMessage,
+          eventTimestamp: event.timestamp,
+        });
+      }
       if (
         event.normalizedStatus &&
         paymentAllowsProgress &&

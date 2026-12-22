@@ -78,16 +78,31 @@ test("packaging weight is added only when configured", () => {
   assert.equal(calculatePackage(lines, cfg({ shippingPackagingWeightGrams: "-5" })).actualGrams, 100);
 });
 
-test("without a configured divisor volumetric weight is not applied or invented", () => {
+test("known dimensions without a configured divisor make the quote unavailable, never actual weight", () => {
   const pkg = calculatePackage(
     [line("A", 1, { weight: 150, product_length_cm: 30, product_width_cm: 20, product_height_cm: 10 })],
     noConfig,
   );
+  for (const carrier of ["DELHIVERY", "DTDC"]) {
+    const result = chargeableWeight(pkg, carrier, noConfig);
+    assert.equal(result.available, false);
+    assert.equal(result.reason, "VOLUMETRIC_DIVISOR_NOT_CONFIGURED");
+    assert.equal(result.volumetricStatus, VOLUMETRIC_STATUS.DIVISOR_NOT_CONFIGURED);
+    assert.equal(result.chargeableGrams, undefined);
+  }
+  // The divisors are courier specific: configuring one does not enable the other.
+  const onlyDelhivery = cfg({ delhiveryVolumetricDivisor: "5000" });
+  assert.equal(chargeableWeight(pkg, "DELHIVERY", onlyDelhivery).available, true);
+  assert.equal(chargeableWeight(pkg, "DTDC", onlyDelhivery).available, false);
+});
+
+test("without dimensions the actual weight is used and the basis is reported", () => {
+  const pkg = calculatePackage([line("A", 1, { weight: 150 })], noConfig);
   const result = chargeableWeight(pkg, "DELHIVERY", noConfig);
+  assert.equal(result.available, true);
   assert.equal(result.volumetricStatus, VOLUMETRIC_STATUS.DIVISOR_NOT_CONFIGURED);
   assert.equal(result.volumetricGrams, null);
   assert.equal(result.chargeableGrams, 150);
-  assert.equal(chargeableWeight(pkg, "DTDC", noConfig).volumetricStatus, VOLUMETRIC_STATUS.DIVISOR_NOT_CONFIGURED);
 });
 
 test("volumetric weight above actual weight is charged", () => {

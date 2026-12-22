@@ -305,7 +305,8 @@ function parseDtdcTimestamp(dateValue, timeValue = "") {
 // phrases so that "Not Delivered" and "Out For Delivery" are never mistaken
 // for "Delivered".
 const CODE_STATUS = Object.freeze({
-  BKD: { status: "SHIPPED" },
+  // Booked only records the consignment; it has not been handed over yet.
+  BKD: {},
   PCUP: { status: "SHIPPED" },
   OUTDLV: { status: "OUT_FOR_DELIVERY" },
   DLV: { status: "DELIVERED" },
@@ -326,7 +327,7 @@ function classifyTrackingText(text) {
   }
   if (/OUT\s*FOR\s*DELIVERY/.test(upper)) return { status: "OUT_FOR_DELIVERY" };
   if (/\bDELIVERED\b/.test(upper)) return { status: "DELIVERED" };
-  if (/\b(BOOKED|PICKED\s*UP|MANIFEST|DISPATCHED|RECEIVED|IN\s*TRANSIT|SHIPPED)\b/.test(upper)) {
+  if (/\b(PICKED\s*UP|DISPATCHED|RECEIVED|IN\s*TRANSIT|SHIPPED)\b/.test(upper)) {
     return { status: "SHIPPED" };
   }
   return {};

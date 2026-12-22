@@ -90,3 +90,24 @@ test("getTrackingDetails keeps the registered pickup location admin-only", async
     pool.query = originalQuery;
   }
 });
+
+test("getTrackingDetails never gives customers the server label path", async () => {
+  const originalQuery = pool.query;
+  pool.query = async (sql) => {
+    if (sql.includes("FROM order_status_history")) return { rows: [] };
+    if (sql.includes("FROM order_shipments")) {
+      return { rows: [{ awb: "D1", label_file_path: "dtdc-labels/internal/order-1.pdf" }] };
+    }
+    if (sql.includes("FROM shipment_tracking_events")) return { rows: [] };
+    throw new Error(`Unexpected tracking query: ${sql}`);
+  };
+  try {
+    const customer = await orderTrackingRepository.getTrackingDetails("order-id");
+    const admin = await orderTrackingRepository.getTrackingDetails("order-id", { admin: true });
+    assert.equal(customer.shipment.label_file_path, undefined);
+    assert.equal(customer.shipment.has_label, true);
+    assert.equal(admin.shipment.label_file_path, "dtdc-labels/internal/order-1.pdf");
+  } finally {
+    pool.query = originalQuery;
+  }
+});
