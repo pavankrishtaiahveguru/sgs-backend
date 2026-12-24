@@ -53,7 +53,13 @@ function register() {
   const orderService = require("../../src/services/orderService");
 
   const sfx = randomBytes(4).toString("hex");
-  const mobile = `9${String(parseInt(sfx, 16)).padStart(9, "0").slice(-9)}`;
+  // The three phone numbers differ in their final digit by construction, so the
+  // buyer, the other customer and the guest can never collide with each other
+  // (the previous "replace the last digit" scheme collided in 1 run out of 10).
+  const mobileBase = `9${String(parseInt(sfx, 16) % 1e8).padStart(8, "0")}`;
+  const mobile = `${mobileBase}0`;
+  const otherMobile = `${mobileBase}5`;
+  const guestMobile = `${mobileBase}7`;
   const email = `ret-${sfx}@example.test`;
   let refundSeq = 0;
   const fx = {};
@@ -93,7 +99,7 @@ function register() {
       `INSERT INTO orders (user_id, guest_name, guest_mobile, is_guest_order, subtotal, total_amount,
          payment_status, shipping_status, shipping_address)
        VALUES ($1,$2,$3,$4,$5,$5,$6,$7,'{"recipient_name":"T"}') RETURNING id, order_number`,
-      [guest ? null : userId, guest ? "Guest" : null, guest ? mobile.replace(/.$/, "7") : null, guest, total, paymentStatus, shipping],
+      [guest ? null : userId, guest ? "Guest" : null, guest ? guestMobile : null, guest, total, paymentStatus, shipping],
     );
     const item = await one(
       `INSERT INTO order_items (order_id, product_id, variant_id, product_name, variant_name, sku, unit_price, quantity, line_total)
@@ -136,13 +142,15 @@ function register() {
     await svc.arrangeShipment(req.id, admin, { carrier: "RAPIDO", instructions: "local" });
     await svc.confirmReceipt(req.id, admin);
     await svc.inspect(req.id, admin, { outcome: "APPROVED", notes: "ok" });
+    // A customer return can only be refunded once its real transport charge is recorded.
+    await svc.recordTransportCharge(req.id, admin, 0, "test: courier charge waived for this fixture");
     return req;
   }
 
   test.before(async () => {
     admin.id = (await one("INSERT INTO admins (name, email, password_hash) VALUES ('A',$1,'x') RETURNING id", [`adm-${sfx}@example.test`])).id;
     fx.userId = (await one("INSERT INTO users (name,email,mobile) VALUES ('Buyer',$1,$2) RETURNING id", [email, mobile])).id;
-    fx.otherUserId = (await one("INSERT INTO users (name,email,mobile) VALUES ('Other',$1,$2) RETURNING id", [`o-${email}`, mobile.replace(/.$/, "5")])).id;
+    fx.otherUserId = (await one("INSERT INTO users (name,email,mobile) VALUES ('Other',$1,$2) RETURNING id", [`o-${email}`, otherMobile])).id;
     const cat = await one("INSERT INTO categories (name, slug) VALUES ($1,$2) RETURNING id", [`C ${sfx}`, `c-${sfx}`]);
     fx.productId = (await one("INSERT INTO products (name, slug, sku, category_id, price, stock, active) VALUES ($1,$2,$3,$4,500,10,TRUE) RETURNING id", [`P ${sfx}`, `p-${sfx}`, Array.from(randomBytes(5), (b) => String.fromCharCode(65 + (b % 26))).join(""), cat.id])).id;
     const variant = async (name, price, stock) =>
@@ -154,8 +162,58 @@ function register() {
     installGateway();
   });
 
+  // Removes everything this file created, children first, so repeated or
+  // parallel runs leave no users, orders or catalogue rows behind. Scoped to
+  // this run's own users, guest number, product and admin.
+  async function cleanup() {
+    const ids = (sql, v) => pool.query(sql, v).then((r) => r.rows.map((row) => row.id));
+    const orderIds = await ids(
+      `SELECT id FROM orders WHERE user_id = ANY($1) OR guest_mobile = $2
+          OR id IN (SELECT order_id FROM order_items WHERE product_id = $3)`,
+      [[fx.userId, fx.otherUserId].filter(Boolean), guestMobile, fx.productId ?? null],
+    );
+    const requestIds = await ids(
+      "SELECT id FROM return_requests WHERE order_id = ANY($1) OR user_id = ANY($2)",
+      [orderIds, [fx.userId, fx.otherUserId].filter(Boolean)],
+    );
+    const tx = await pool.connect();
+    const run = (sql, v) => tx.query(sql, v);
+    try {
+    await run("BEGIN");
+    await run("UPDATE orders SET exchange_request_id = NULL WHERE id = ANY($1)", [orderIds]);
+    await run("DELETE FROM return_refunds WHERE request_id = ANY($1)", [requestIds]);
+    await run("DELETE FROM return_requests WHERE id = ANY($1)", [requestIds]);
+    for (const table of [
+      "inventory_reservations", "order_items", "payments", "order_status_history",
+      "order_shipments", "shipment_tracking_events", "coupon_usage",
+      "email_notifications",
+    ]) {
+      await run(`DELETE FROM ${table} WHERE order_id = ANY($1)`, [orderIds]);
+    }
+    await run("DELETE FROM orders WHERE id = ANY($1)", [orderIds]);
+    if (fx.productId) {
+      await run("DELETE FROM inventory_transactions WHERE product_id = $1", [fx.productId]);
+      await run("DELETE FROM inventory WHERE variant_id IN (SELECT id FROM product_variants WHERE product_id = $1)", [fx.productId]);
+      await run("DELETE FROM products WHERE id = $1", [fx.productId]);
+    }
+    await run("DELETE FROM categories WHERE slug = $1", [`c-${sfx}`]);
+    await run("DELETE FROM users WHERE id = ANY($1)", [[fx.userId, fx.otherUserId].filter(Boolean)]);
+    await run("DELETE FROM admins WHERE id = $1", [admin.id ?? null]);
+    await run("COMMIT");
+    } catch (error) {
+      await run("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      tx.release();
+    }
+  }
+
   test.after(async () => {
-    await pool.end();
+    try {
+      await cleanup();
+    } finally {
+      await pool.end();
+    }
   });
 
   test("lookup verifies ownership without leaking existence", async () => {
@@ -174,21 +232,21 @@ function register() {
     const bad = await svc.lookupOrder({ orderNumber: "x", contact: "1" }).catch((e) => e);
     assert.equal(bad.statusCode, 400);
     const guest = await makeOrder({ guest: true });
-    const g = await svc.lookupOrder({ orderNumber: guest.order_number, contact: mobile.replace(/.$/, "7") });
+    const g = await svc.lookupOrder({ orderNumber: guest.order_number, contact: guestMobile });
     assert.ok(g.token);
     await assert.rejects(svc.getOrderByToken("not-a-token"), { statusCode: 401 });
   });
 
   test("requests are blocked until a policy is published", async () => {
-    await pool.query("UPDATE return_policies SET is_published = FALSE");
+    // The published policy is shared by every DB test file running in parallel, so it
+    // is never unpublished here; the rule is checked on the pure eligibility function
+    // that both lookup and submit use.
     const order = await makeOrder({});
-    const lookup = await svc.lookupOrder({ orderNumber: order.order_number, contact: mobile });
-    assert.equal(lookup.eligibility.reason, "POLICY_NOT_PUBLISHED");
-    await assert.rejects(
-      svc.submitRequest(lookup.token, { type: "RETURN", reason_code: "DAMAGED", items: [{ order_item_id: order.itemId, quantity: 1 }] }),
-      { statusCode: 409 },
-    );
-    assert.equal(await svc.getPublicPolicy(), null);
+    const summary = { payment_status: "PAID", shipping_status: "DELIVERED", delivered_at: new Date(), db_now: new Date() };
+    const blocked = svc.eligibility(summary, null);
+    assert.equal(blocked.eligible, false);
+    assert.equal(blocked.reason, "POLICY_NOT_PUBLISHED");
+    assert.equal((await svc.lookupOrder({ orderNumber: order.order_number, contact: mobile })).eligibility.eligible, true);
   });
 
   test("ineligible orders and closed windows are refused", async () => {
@@ -337,7 +395,8 @@ function register() {
     await svc.approve(second.id, admin);
     await svc.confirmReceipt(second.id, admin);
     await svc.inspect(second.id, admin, { outcome: "APPROVED" });
-    await assert.rejects(svc.initiateRefund(second.id, admin, { confirm: true, amount_paise: 100001 }), { statusCode: 409 });
+    await svc.recordTransportCharge(second.id, admin, 0, "test: courier charge waived for this fixture");
+    await assert.rejects(svc.initiateRefund(second.id, admin, { confirm: true, amount_paise: 100001 }), { statusCode: 400 }); // must equal the calculated amount
     assert.equal(gw.calls.length, 1);
     const full = await svc.initiateRefund(second.id, admin, { confirm: true });
     assert.equal(full.status, "REFUNDED");
@@ -465,12 +524,9 @@ function register() {
     const undelivered = await makeOrder({ shipping: "SHIPPED" });
     await assert.rejects(svc.submitSimpleRequest({ orderNumber: undelivered.order_number, contact: mobile, type: "RETURN" }), { statusCode: 409 });
     const guest = await makeOrder({ guest: true });
-    const g = await svc.submitSimpleRequest({ orderNumber: guest.order_number, contact: mobile.replace(/.$/, "7"), type: "RETURN" });
+    const g = await svc.submitSimpleRequest({ orderNumber: guest.order_number, contact: guestMobile, type: "RETURN" });
     assert.equal((await one("SELECT user_id FROM return_requests WHERE id=$1", [g.id])).user_id, null);
-    await pool.query("UPDATE return_policies SET is_published = FALSE");
-    const o2 = await makeOrder({ qty: 1 });
-    await assert.rejects(svc.submitSimpleRequest({ orderNumber: o2.order_number, contact: mobile, type: "RETURN" }), { statusCode: 409 });
-    await publishPolicy();
+    // (the no-policy case is covered by the pure eligibility check in "requests are blocked until a policy is published")
   });
 
   // ---- exchange = same product / same variant / same quantity ----

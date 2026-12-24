@@ -8,7 +8,6 @@ const { env, getDelhiveryStatus } = require("./config/env");
 const pool = require("./config/database");
 const returnRoutes = require("./routes/returnRoutes");
 const adminReturnRoutes = require("./routes/adminReturnRoutes");
-const adminNotificationRoutes = require("./routes/adminNotificationRoutes");
 const notificationController = require("./controllers/notificationController");
 const authRoutes = require("./routes/authRoutes");
 const adminAuthRoutes = require("./routes/adminAuthRoutes");
@@ -24,8 +23,6 @@ const adminInventoryRoutes = require("./routes/adminInventoryRoutes");
 const productRoutes = require("./routes/productRoutes");
 const bannerRoutes = require("./routes/bannerRoutes");
 const adminBannerRoutes = require("./routes/adminBannerRoutes");
-const noticeRoutes = require("./routes/noticeRoutes");
-const adminNoticeRoutes = require("./routes/adminNoticeRoutes");
 const reelRoutes = require("./routes/reelRoutes");
 const adminReelRoutes = require("./routes/adminReelRoutes");
 const reviewRoutes = require("./routes/reviewRoutes");
@@ -41,6 +38,9 @@ const delhiveryController = require("./controllers/delhiveryController");
 const { createDelhiveryWebhookGuards } = require("./middlewares/delhiveryWebhookMiddleware");
 const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
 const adminCouponRoutes = require("./routes/adminCouponRoutes");
+const maintenanceGuard = require("./middlewares/maintenanceMiddleware");
+const maintenanceRoutes = require("./routes/maintenanceRoutes");
+const adminMaintenanceRoutes = require("./routes/adminMaintenanceRoutes");
 const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
 
 const app = express();
@@ -54,6 +54,7 @@ if (["incomplete", "invalid"].includes(delhiveryStartupStatus.status)) {
 }
 
 app.disable("x-powered-by");
+if (env.trustProxyHops > 0) app.set("trust proxy", env.trustProxyHops);
 app.use(helmet());
 app.use((request, response, next) => {
   request.requestId = request.get("x-request-id") || randomUUID();
@@ -167,6 +168,28 @@ async function healthHandler(request, response) {
 app.get("/api/health", healthHandler);
 app.get("/health", healthHandler);
 
+// Customer-facing storefront APIs, blocked with 503 while maintenance is on.
+// Deliberately NOT listed (they keep working): /api/admin/** and /admin/** (admin
+// login included), the Razorpay and Delhivery webhooks (registered above),
+// /api/payments/razorpay/verify (completes a payment the customer already made),
+// and POST /api/guest/payments/razorpay/verify + /guest/payments/razorpay/verify
+// (the guest equivalent; exact paths exempted inside maintenanceGuard),
+// /api/internal/** (notification cron), /api/health, /api/maintenance, /uploads.
+const STOREFRONT_PREFIXES = [
+  "/api/returns",
+  "/api/auth", "/auth",
+  "/api/guest", "/guest",
+  "/api/customer", "/customer",
+  "/api/categories", "/categories",
+  "/api/nested-subcategories",
+  "/api/products", "/products",
+  "/api/banners", "/banners",
+  "/api/instagram-reels", "/instagram-reels",
+  "/api/reviews", "/reviews",
+];
+app.use(STOREFRONT_PREFIXES, maintenanceGuard);
+app.use("/api/maintenance", maintenanceRoutes);
+
 app.use("/api/returns", returnRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/auth", authRoutes);
@@ -205,7 +228,6 @@ app.use("/api/products", productRoutes);
 app.use("/products", productRoutes);
 app.use("/api/banners", bannerRoutes);
 app.use("/banners", bannerRoutes);
-app.use("/api/notices", noticeRoutes);
 app.use("/api/instagram-reels", reelRoutes);
 app.use("/instagram-reels", reelRoutes);
 app.use("/api/reviews", reviewRoutes);
@@ -234,12 +256,6 @@ app.use(
   adminMiddleware,
   adminBannerRoutes,
 );
-app.use(
-  "/api/admin/notices",
-  authMiddleware,
-  adminMiddleware,
-  adminNoticeRoutes,
-);
 app.use("/api/admin/categories", authMiddleware, adminMiddleware, adminCategoryRoutes);
 app.use(
   "/api/admin/subcategories",
@@ -266,7 +282,6 @@ app.use(
   adminInventoryRoutes,
 );
 app.use("/api/admin/returns", authMiddleware, adminMiddleware, adminReturnRoutes);
-app.use("/api/admin/notifications", authMiddleware, adminMiddleware, adminNotificationRoutes);
 app.get("/api/internal/notifications/process", notificationController.cron);
 app.post("/api/internal/notifications/process", notificationController.cron);
 app.use("/api/admin/orders", authMiddleware, adminMiddleware, adminOrderRoutes);
@@ -287,6 +302,12 @@ app.use(
   authMiddleware,
   adminMiddleware,
   adminCouponRoutes,
+);
+app.use(
+  "/api/admin/maintenance",
+  authMiddleware,
+  adminMiddleware,
+  adminMaintenanceRoutes,
 );
 app.use("/api/admin", authMiddleware, adminMiddleware);
 app.use(notFound);

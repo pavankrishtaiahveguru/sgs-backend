@@ -4,6 +4,7 @@ const { env } = require("../config/env");
 const AppError = require("../utils/appError");
 const repo = require("../repositories/returnRepository");
 const razorpayConfig = require("../config/razorpay");
+const rules = require("./returnRules");
 
 const REASONS = [
   "DAMAGED",
@@ -108,6 +109,8 @@ function policyView(policy) {
   };
 }
 
+// Eligibility uses the DATABASE clock (order.db_now) and the recorded delivery
+// timestamp, never the browser or application-server time.
 function eligibility(order, policy) {
   if (!policy) {
     return { eligible: false, reason: "POLICY_NOT_PUBLISHED", message: "Returns and exchanges are not open yet. Please contact support." };
@@ -118,20 +121,37 @@ function eligibility(order, policy) {
   if (order.shipping_status !== "DELIVERED") {
     return { eligible: false, reason: "NOT_DELIVERED", message: "Return or exchange can be requested after your order is delivered." };
   }
+  const now = order.db_now ? new Date(order.db_now) : new Date();
   const deliveredAt = order.delivered_at ? new Date(order.delivered_at) : null;
-  const ageDays = deliveredAt ? (Date.now() - deliveredAt.getTime()) / 86400000 : null;
   const windows = {
     RETURN: policy.return_window_days,
     EXCHANGE: policy.exchange_window_days,
   };
   const open = {};
+  const deadlines = {};
   for (const type of ["RETURN", "EXCHANGE"]) {
-    open[type] = !windows[type] || ageDays === null || ageDays <= windows[type];
+    deadlines[type] = deliveredAt && windows[type] ? rules.addHours(deliveredAt, windows[type] * 24) : null;
+    open[type] = !windows[type] || !deliveredAt || now.getTime() <= deadlines[type].getTime();
   }
-  if (!open.RETURN && !open.EXCHANGE) {
+  // Wrong/damaged claims need a recorded delivery time: the 48 hours run from it.
+  const claimDeadline = deliveredAt ? rules.addHours(deliveredAt, rules.WRONG_DAMAGED_WINDOW_HOURS) : null;
+  const claimOpen = Boolean(deliveredAt) && rules.withinWindow(deliveredAt, now, rules.WRONG_DAMAGED_WINDOW_HOURS);
+  if (!open.RETURN && !open.EXCHANGE && !claimOpen) {
     return { eligible: false, reason: "WINDOW_CLOSED", message: "The request window for this order has closed." };
   }
-  return { eligible: true, allowed_types: Object.keys(open).filter((t) => open[t]) };
+  return {
+    eligible: true,
+    allowed_types: Object.keys(open).filter((t) => open[t]),
+    claim: {
+      open: claimOpen,
+      deadline: claimDeadline,
+      remaining_seconds: claimDeadline ? Math.max(0, Math.floor(rules.remainingMs(claimDeadline, now) / 1000)) : null,
+      reason: !deliveredAt ? "NO_DELIVERY_TIMESTAMP" : claimOpen ? null : "WINDOW_EXPIRED",
+    },
+    return_deadline: deadlines.RETURN,
+    exchange_deadline: deadlines.EXCHANGE,
+    server_time: now,
+  };
 }
 
 async function orderView(orderId) {
@@ -154,6 +174,7 @@ async function orderView(orderId) {
       quantity: item.quantity,
       unit_price: item.unit_price,
       eligible_quantity: item.eligible_quantity,
+      replacement_in_stock: item.replacement_in_stock === true,
     })),
     eligibility: eligibility(order, policy),
     reasons: REASONS,
@@ -207,19 +228,64 @@ async function getOrderByToken(token) {
   return orderView(orderIdFromToken(token));
 }
 
+const rupees = (paise) => (paise === null || paise === undefined ? null : Number(paise) / 100);
+
+// Customer-safe refund breakdown. Admin-only reasoning (policy internals,
+// missing-rule diagnostics, admin ids) is never included.
+function customerRefundBreakdown(row) {
+  const calc = row.refund_calculation;
+  if (!calc || row.request_type !== "RETURN") return null;
+  if (["REQUESTED", "REJECTED"].includes(row.status)) return null;
+  const computed = calc.status === "COMPUTED";
+  const storePays = calc.transport_payer === "STORE";
+  return {
+    calculated: computed,
+    original_item_amount: rupees(calc.original_item_paise),
+    allocated_discount: rupees(calc.allocated_discount_paise),
+    refundable_item_amount: rupees(calc.refundable_item_paise),
+    transport_paid_by: calc.transport_payer === "STORE" ? "SGS" : calc.transport_payer === "CUSTOMER" ? "CUSTOMER" : null,
+    // For approved wrong/damaged claims this is the transport SGS paid (when recorded).
+    sgs_transport_amount: storePays ? rupees(calc.recorded_transport_charge_paise) : null,
+    customer_transport_deduction: computed ? rupees(calc.customer_transport_deduction_paise) : null,
+    final_refund_amount: computed ? rupees(calc.final_refund_paise) : null,
+    note: computed ? null : "Your final refund amount will be confirmed by our team.",
+  };
+}
+
+function refundStage(row, refunds) {
+  if (row.request_type !== "RETURN") return null;
+  const latest = refunds[refunds.length - 1];
+  if (latest) {
+    if (latest.status === "PROCESSED") return "COMPLETED";
+    if (latest.status === "FAILED") return "FAILED";
+    return "PROCESSING";
+  }
+  return row.status === "REFUND_PENDING" ? "APPROVED" : null;
+}
+
 function customerRequestView(row, events, refunds) {
+  const now = row.db_now || new Date();
   return {
     id: row.id,
     reference: row.reference,
     type: row.request_type,
+    category: row.request_category,
+    issue_type: row.issue_type,
     status: row.status,
+    approval_state: rules.approvalState(row, now),
     order_number: row.order_number,
     reason_code: row.reason_code,
     comments: row.comments,
     rejection_reason: row.rejection_reason,
     customer_message: row.customer_message,
     requested_at: row.requested_at,
+    customer_submission_deadline: row.customer_submission_deadline,
+    admin_approval_deadline: row.admin_approval_deadline,
+    decision_at: row.admin_decision_at,
+    // What the customer is told: the rejection reason, else the store's message.
+    decision_message: row.rejection_reason || row.customer_message || null,
     updated_at: row.updated_at,
+    server_time: now,
     items: row.items,
     return_shipment: row.return_shipment
       ? {
@@ -235,6 +301,8 @@ function customerRequestView(row, events, refunds) {
           status: row.latest_refund_status,
         }
       : null,
+    refund_stage: refundStage(row, refunds),
+    refund_breakdown: customerRefundBreakdown(row),
     replacement_order: row.replacement_order_number
       ? {
           order_number: row.replacement_order_number,
@@ -258,9 +326,28 @@ async function buildCustomerView(row) {
   return customerRequestView(row, events, refunds);
 }
 
+function categoryFor(payload) {
+  if (payload.type === "EXCHANGE") return rules.CATEGORY.EXCHANGE;
+  return payload.category === rules.CATEGORY.WRONG_DAMAGED
+    ? rules.CATEGORY.WRONG_DAMAGED
+    : rules.CATEGORY.CUSTOMER_RETURN;
+}
+
 async function submitRequest(token, payload) {
   const orderId = orderIdFromToken(token);
-  if (!payload.simple && !REASONS.includes(payload.reason_code)) {
+  const category = categoryFor(payload);
+  const claim = category === rules.CATEGORY.WRONG_DAMAGED;
+  if (payload.category === rules.CATEGORY.WRONG_DAMAGED && payload.type !== "RETURN") {
+    throw new AppError("Wrong or damaged item claims are submitted as returns.", 400);
+  }
+  let reasonCode = payload.reason_code;
+  if (claim) {
+    if (!rules.ISSUE_TYPES[payload.issue_type]) throw new AppError("Select the type of issue.", 400);
+    if (String(payload.comments || "").trim().length < 10) {
+      throw new AppError("Please describe the issue (at least 10 characters).", 400);
+    }
+    reasonCode = rules.ISSUE_REASON_CODE[payload.issue_type];
+  } else if (!payload.simple && !REASONS.includes(reasonCode)) {
     throw new AppError("Select a valid reason.", 400);
   }
   const client = await pool.connect();
@@ -271,7 +358,19 @@ async function submitRequest(token, payload) {
     const policy = await repo.getPublishedPolicy(client);
     const check = eligibility(order, policy);
     if (!check.eligible) throw new AppError(check.message, 409);
-    if (!check.allowed_types.includes(payload.type)) {
+    if (claim) {
+      // Customer submission deadline: 48 hours from the recorded delivery, judged by
+      // the database clock. This never applies to an admin decision.
+      if (check.claim.reason === "NO_DELIVERY_TIMESTAMP") {
+        throw new AppError("We could not verify the delivery time of this order. Please contact support.", 409);
+      }
+      if (!check.claim.open) {
+        throw new AppError(
+          "The 48-hour window to report a wrong, damaged or defective item has ended for this order.",
+          409,
+        );
+      }
+    } else if (!check.allowed_types.includes(payload.type)) {
       throw new AppError("The request window for this option has closed.", 409);
     }
     const items = await repo.getItemsWithEligibility(orderId, client);
@@ -305,28 +404,57 @@ async function submitRequest(token, payload) {
         throw new AppError("One of the selected items is not part of this order.", 400);
       }
       seen.add(item.order_item_id);
+      // Blocks double submits: a wrong/damaged claim stays "open" until rejected or
+      // closed; for other kinds an identical (same item, same quantity) pending
+      // request counts as a duplicate. Different partial quantities are allowed and
+      // are still bounded by the database quantity guard.
+      const { rows: duplicate } = await client.query(
+        `SELECT r.reference FROM return_requests r
+         JOIN return_request_items i ON i.request_id = r.id
+         WHERE i.order_item_id = $1 AND r.request_category = $2
+           AND (($4::int = i.quantity AND r.status = 'REQUESTED')
+                OR ($3::boolean AND r.status NOT IN ('REJECTED','CLOSED')))
+         LIMIT 1`,
+        [item.order_item_id, category, claim, requested.quantity],
+      );
+      if (duplicate.length) {
+        throw new AppError(
+          `You already have an active request for "${item.product_name}" (${duplicate[0].reference}).`,
+          409,
+        );
+      }
       if (requested.quantity > item.eligible_quantity) {
         throw new AppError(
           `Only ${item.eligible_quantity} unit(s) of "${item.product_name}" can still be requested.`,
           409,
         );
       }
-      const row = {
+      resolved.push({
         orderItemId: item.order_item_id,
         quantity: requested.quantity,
         unitPrice: item.unit_price,
-      };
-      resolved.push(row);
+      });
     }
+    const submissionDeadline = claim
+      ? check.claim.deadline
+      : category === rules.CATEGORY.EXCHANGE
+        ? check.exchange_deadline
+        : check.return_deadline;
     const request = await repo.insertRequest(
       {
         type: payload.type,
+        category,
+        issueType: claim ? payload.issue_type : null,
         orderId,
         userId: order.user_id,
-        reasonCode: payload.reason_code,
+        reasonCode,
         comments: (payload.comments || "").trim(),
         policyId: policy.id,
         policySnapshot: policyView(policy),
+        deliveredAt: order.delivered_at,
+        customerSubmissionDeadline: submissionDeadline,
+        // The 24-hour admin review SLA applies to customer-initiated returns only.
+        adminApprovalHours: category === rules.CATEGORY.CUSTOMER_RETURN ? rules.ADMIN_APPROVAL_SLA_HOURS : null,
       },
       client,
     );
@@ -338,7 +466,8 @@ async function submitRequest(token, payload) {
         toStatus: "REQUESTED",
         actorType: "CUSTOMER",
         actorId: order.user_id,
-        note: "Request submitted.",
+        note: "Request submitted; pending approval.",
+        metadata: { category },
       },
       client,
     );
@@ -401,7 +530,35 @@ async function savePolicy(data, adminId) {
   return repo.createPolicyVersion(data, adminId);
 }
 
+// Read-only history of every saved policy version.
+async function getPolicyHistory() {
+  return { versions: await repo.listPolicyVersions() };
+}
+
+async function getPolicyVersion(version) {
+  const policy = await repo.getPolicyVersion(version);
+  if (!policy) throw new AppError("Policy version not found.", 404);
+  return { policy };
+}
+
 /* ----------------------------------- admin --------------------------------- */
+
+function timing(row) {
+  const now = row.db_now || new Date();
+  const left = rules.remainingMs(row.admin_approval_deadline, now);
+  const pending = row.status === "REQUESTED";
+  return {
+    approval_state: rules.approvalState(row, now),
+    // Positive while inside the admin SLA, null once decided or when there is no SLA.
+    approval_remaining_seconds: pending && left !== null && left >= 0 ? Math.floor(left / 1000) : null,
+    approval_overdue_seconds: pending && left !== null && left < 0 ? Math.floor(-left / 1000) : null,
+    customer_window_remaining_seconds:
+      row.customer_submission_deadline
+        ? Math.max(0, Math.floor(rules.remainingMs(row.customer_submission_deadline, now) / 1000))
+        : null,
+    server_time: now,
+  };
+}
 
 async function adminList(filters) {
   const { rows, total } = await repo.listAdmin(filters);
@@ -410,13 +567,21 @@ async function adminList(filters) {
       id: row.id,
       reference: row.reference,
       type: row.request_type,
+      category: row.request_category,
+      issue_type: row.issue_type,
       status: row.status,
       order_number: row.order_number,
       customer_name: row.customer_name,
       customer_phone: row.customer_phone,
+      customer_email: row.customer_email,
       products: row.items.map((item) => `${item.product_name} × ${item.quantity}`),
       requested_at: row.requested_at,
+      customer_submission_deadline: row.customer_submission_deadline,
+      admin_approval_deadline: row.admin_approval_deadline,
+      admin_decision_at: row.admin_decision_at,
+      admin_decision_reason: row.admin_decision_reason,
       courier: row.return_shipment?.carrier || null,
+      ...timing(row),
     })),
     total,
     page: filters.page,
@@ -424,16 +589,18 @@ async function adminList(filters) {
   };
 }
 
-async function adminStats(type) {
-  return repo.counts(type);
+async function adminStats(type, category) {
+  return repo.counts(type, category);
 }
 
 async function adminDetail(requestId) {
   const row = await repo.getById(requestId);
   if (!row) throw new AppError("Request not found.", 404);
-  const [events, refunds] = await Promise.all([
+  const [events, refunds, notifications, chargeHistory] = await Promise.all([
     repo.getEvents(requestId, false),
     repo.getRefunds(requestId),
+    repo.getNotifications(requestId),
+    repo.getChargeHistory(requestId),
   ]);
   const { rows: inspection } = await pool.query(
     "SELECT outcome, notes, inspected_at FROM return_inspections WHERE request_id = $1",
@@ -441,10 +608,23 @@ async function adminDetail(requestId) {
   );
   return {
     ...row,
+    ...timing(row),
     refunded_paise: Number(row.refunded_paise),
+    transport_charge_paise: row.transport_charge_paise === null ? null : Number(row.transport_charge_paise),
     inspection: inspection[0] || null,
     refunds,
+    refund_stage: refundStage(row, refunds),
+    transport_charge_history: chargeHistory,
+    transport_charge_correctable:
+      row.request_type === "RETURN" &&
+      rules.payerFor(row.request_category || rules.CATEGORY.CUSTOMER_RETURN) === "CUSTOMER" &&
+      row.transport_charge_paise !== null &&
+      TRANSPORT_EDITABLE.includes(row.status) &&
+      refunds.length === 0,
     history: events,
+    // Email delivery state, including "no verified email" skips.
+    notifications,
+    email_unavailable: notifications.some((n) => n.skip_reason === "NO_RECIPIENT" && n.recipient_type === "CUSTOMER"),
     allowed_next: TRANSITIONS[row.status] || [],
   };
 }
@@ -488,10 +668,48 @@ async function move(client, request, to, admin, eventType, note, extra = {}) {
   return { ...request, status: to };
 }
 
+// Computes (and stores) the refund snapshot from persisted order data. Called
+// inside the request's own transaction with the request row already locked.
+async function calculateRefund(client, request) {
+  const order = await repo.getOrderSummary(request.order_id, client);
+  const [orderLines, requestItems] = await Promise.all([
+    repo.getOrderLines(request.order_id, client),
+    repo.getRequestItemsWithPrior(request, client),
+  ]);
+  const calculation = rules.computeRefund({
+    orderLines,
+    requestItems,
+    orderDiscountPaise: Math.round(Number(order.discount || 0) * 100),
+    category: request.request_category || rules.CATEGORY.CUSTOMER_RETURN,
+    recordedTransportPaise: request.transport_charge_paise === null || request.transport_charge_paise === undefined
+      ? null
+      : Number(request.transport_charge_paise),
+  });
+  calculation.calculated_at = order.db_now;
+  // For audit only: what the (never modified) policy snapshot said. It does not
+  // influence the calculation.
+  calculation.policy_snapshot_payer = request.policy_snapshot?.reverse_shipping_payer || null;
+  await repo.saveRefundCalculation(request.id, calculation, calculation.transport_payer, client);
+  return calculation;
+}
+
+// Admin decisions are NEVER limited by the customer's submission window or by the
+// 24-hour admin SLA: the only requirement is that the request is still undecided.
+// The request row is locked by withRequest, so two concurrent decisions serialize
+// and the loser fails the state-machine check.
 async function approve(requestId, admin, note) {
-  await withRequest(requestId, (client, request) =>
-    move(client, request, "APPROVED", admin, "APPROVED", note, { customerMessage: note }),
-  );
+  await withRequest(requestId, async (client, request) => {
+    if (request.request_type === "RETURN" && request.status === "REQUESTED") {
+      // Stored before the status event so the approval email carries the breakdown.
+      await calculateRefund(client, request);
+    }
+    return move(client, request, "APPROVED", admin, "APPROVED", note, {
+      customerMessage: note,
+      decision: true,
+      decisionReason: note || null,
+      decisionBy: admin?.id,
+    });
+  });
   return adminDetail(requestId);
 }
 
@@ -500,8 +718,116 @@ async function reject(requestId, admin, reason) {
   await withRequest(requestId, (client, request) =>
     move(client, request, "REJECTED", admin, "REJECTED", reason.trim(), {
       rejectionReason: reason.trim(),
+      decision: true,
+      decisionReason: reason.trim(),
+      decisionBy: admin?.id,
     }),
   );
+  return adminDetail(requestId);
+}
+
+const TRANSPORT_EDITABLE = [
+  "APPROVED", "RETURN_PICKUP_PENDING", "RETURN_PICKUP_FAILED", "RETURN_IN_TRANSIT",
+  "RETURN_RECEIVED", "INSPECTION_PENDING", "INSPECTION_APPROVED", "REFUND_PENDING",
+];
+
+// Records the actual return transport charge (from the courier's own bill) so the
+// refund can be calculated. It is recorded ONCE per request, with the admin, time
+// and (for a customer-paid return) a reason when the amount is zero, so it can
+// never be deducted twice or silently replaced. Nothing here estimates a rate.
+async function recordTransportCharge(requestId, admin, amountPaise, reason) {
+  if (!Number.isInteger(amountPaise) || amountPaise < 0) {
+    throw new AppError("Enter the return transport charge in whole paise (0 or more).", 400);
+  }
+  const note = String(reason || "").trim();
+  await withRequest(requestId, async (client, request) => {
+    if (request.request_type !== "RETURN") throw new AppError("Only return requests have a transport charge.", 409);
+    if (!TRANSPORT_EDITABLE.includes(request.status)) {
+      throw new AppError("The transport charge can only be recorded after approval and before the refund starts.", 409);
+    }
+    if (request.transport_charge_paise !== null && request.transport_charge_paise !== undefined) {
+      throw new AppError("A transport charge has already been recorded for this request.", 409);
+    }
+    const customerPays = rules.payerFor(request.request_category || rules.CATEGORY.CUSTOMER_RETURN) === "CUSTOMER";
+    if (customerPays && amountPaise === 0 && note.length < 3) {
+      throw new AppError("A reason is required to record a return transport charge of ₹0.", 400);
+    }
+    if (!(await repo.setTransportCharge(request.id, { paise: amountPaise, adminId: admin.id, reason: note }, client))) {
+      throw new AppError("A transport charge has already been recorded for this request.", 409);
+    }
+    await repo.insertChargeHistory(
+      { requestId: request.id, kind: "RECORDED", paise: amountPaise, reason: note, adminId: admin.id },
+      client,
+    );
+    const updated = await repo.lockRequest(request.id, client);
+    const calculation = await calculateRefund(client, updated);
+    await repo.insertEvent(
+      {
+        requestId: request.id,
+        eventType: "TRANSPORT_CHARGE_RECORDED",
+        actorType: "ADMIN",
+        actorId: admin.id,
+        note: `Return transport charge recorded: ₹${(amountPaise / 100).toFixed(2)}${note ? ` (${note})` : ""}.`,
+        customerVisible: false,
+        metadata: { amount_paise: amountPaise, reason: note || null, calculation_status: calculation.status },
+      },
+      client,
+    );
+  });
+  return adminDetail(requestId);
+}
+
+// Corrects a charge that was already recorded. Only a customer return's charge
+// can be corrected (wrong/damaged claims always use STORE), never once any
+// refund exists, and only against the value the admin actually saw. Every change
+// is appended to an immutable history; the request keeps just the latest value.
+async function correctTransportCharge(requestId, admin, { amountPaise, expectedPaise, reason }) {
+  if (!Number.isInteger(amountPaise) || amountPaise < 0) {
+    throw new AppError("Enter the corrected transport charge in whole paise (0 or more).", 400);
+  }
+  if (!Number.isInteger(expectedPaise) || expectedPaise < 0) {
+    throw new AppError("State the charge you are correcting.", 400);
+  }
+  const note = String(reason || "").trim();
+  if (note.length < 3) throw new AppError("A reason is required to correct the transport charge.", 400);
+  await withRequest(requestId, async (client, request) => {
+    if (request.request_type !== "RETURN") throw new AppError("Only return requests have a transport charge.", 409);
+    if (rules.payerFor(request.request_category || rules.CATEGORY.CUSTOMER_RETURN) !== "CUSTOMER") {
+      throw new AppError("Wrong or damaged claims are paid by SGS; their transport charge is not corrected here.", 409);
+    }
+    if (request.transport_charge_paise === null || request.transport_charge_paise === undefined) {
+      throw new AppError("No transport charge has been recorded yet; record it first.", 409);
+    }
+    if (!TRANSPORT_EDITABLE.includes(request.status) || (await repo.hasAnyRefund(request.id, client))) {
+      throw new AppError("The transport charge can no longer be corrected because the refund has started.", 409);
+    }
+    const current = Number(request.transport_charge_paise);
+    if (current !== expectedPaise) {
+      throw new AppError("The transport charge was changed by someone else. Reload and try again.", 409);
+    }
+    if (amountPaise === current) throw new AppError("The corrected charge is the same as the current charge.", 409);
+    if (!(await repo.replaceTransportCharge(request.id, { expectedPaise: current, paise: amountPaise, adminId: admin.id, reason: note }, client))) {
+      throw new AppError("The transport charge was changed by someone else. Reload and try again.", 409);
+    }
+    await repo.insertChargeHistory(
+      { requestId: request.id, kind: "CORRECTED", previousPaise: current, paise: amountPaise, reason: note, adminId: admin.id },
+      client,
+    );
+    const updated = await repo.lockRequest(request.id, client);
+    const calculation = await calculateRefund(client, updated);
+    await repo.insertEvent(
+      {
+        requestId: request.id,
+        eventType: "TRANSPORT_CHARGE_CORRECTED",
+        actorType: "ADMIN",
+        actorId: admin.id,
+        note: `Return transport charge corrected from ₹${(current / 100).toFixed(2)} to ₹${(amountPaise / 100).toFixed(2)} (${note}).`,
+        customerVisible: false,
+        metadata: { previous_paise: current, amount_paise: amountPaise, reason: note, calculation_status: calculation.status },
+      },
+      client,
+    );
+  });
   return adminDetail(requestId);
 }
 
@@ -787,13 +1113,6 @@ async function completeExchange(requestId, admin) {
 
 /* ---------------------------------- refunds -------------------------------- */
 
-function defaultRefundPaise(items) {
-  return items.reduce(
-    (sum, item) => sum + Math.round(Number(item.unit_price) * 100) * Number(item.quantity),
-    0,
-  );
-}
-
 async function applyRefundOutcome(client, refundRow, gatewayRefund, admin) {
   const status = String(gatewayRefund.status || "").toLowerCase();
   const fields = {
@@ -850,8 +1169,22 @@ async function initiateRefund(requestId, admin, { amount_paise: requestedPaise, 
     if (/cod|cash/i.test(payment.method || "")) {
       throw new AppError("Cash-on-delivery orders are not refunded through Razorpay.", 409);
     }
-    const items = await repo.getItemsForRefund(request.id, client);
-    const amount = requestedPaise ?? defaultRefundPaise(items);
+    // The refund is always recalculated from persisted data under the request lock,
+    // so the amount sent to Razorpay is exactly the amount the customer was shown.
+    const calculation = await calculateRefund(client, request);
+    // No manual amount can bypass the calculation: a customer return cannot be
+    // refunded until its actual transport charge has been recorded.
+    if (calculation.status !== "COMPUTED") {
+      throw new AppError(`${calculation.reason} Record the return transport charge first.`, 409);
+    }
+    if (requestedPaise !== undefined && requestedPaise !== null && requestedPaise !== calculation.final_refund_paise) {
+      throw new AppError(
+        `The refund must match the calculated amount of ₹${(calculation.final_refund_paise / 100).toFixed(2)}.`,
+        400,
+      );
+    }
+    const amount = calculation.final_refund_paise;
+    if (amount <= 0) throw new AppError("No refund is due for this request after deductions.", 409);
     const committed = await repo.committedRefundPaise(payment.id, client);
     const remaining = Number(payment.gateway_amount_paise) - committed;
     if (!Number.isInteger(amount) || amount <= 0) throw new AppError("Invalid refund amount.", 400);
@@ -868,6 +1201,7 @@ async function initiateRefund(requestId, admin, { amount_paise: requestedPaise, 
         currency: payment.gateway_currency || "INR",
         idempotencyKey: `sgs-refund-${request.id}-${attempt}`,
         adminId: admin.id,
+        calculation,
       },
       client,
     );
@@ -1039,6 +1373,7 @@ async function handleRefundWebhook(event) {
 }
 
 module.exports = {
+  eligibility, // exported for unit tests only
   REASONS,
   TRANSITIONS,
   setGateway,
@@ -1054,6 +1389,8 @@ module.exports = {
   getPublicPolicy,
   getAdminPolicy,
   savePolicy,
+  getPolicyHistory,
+  getPolicyVersion,
   adminList,
   adminStats,
   adminDetail,
@@ -1064,6 +1401,8 @@ module.exports = {
   confirmReceipt,
   inspect,
   closeRequest,
+  recordTransportCharge,
+  correctTransportCharge,
   createReplacementOrder,
   syncReplacement,
   markDispatchFailed,

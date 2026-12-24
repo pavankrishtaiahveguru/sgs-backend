@@ -2,26 +2,13 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const nodemailer = require("nodemailer");
 const { env } = require("../src/config/env");
+const emailTransport = require("../src/services/emailTransport");
 
-const originalSmtpSettings = {
-  host: env.smtpHost,
-  port: env.smtpPort,
-  from: env.smtpFrom,
-};
-const sentMessages = [];
-const originalCreateTransport = nodemailer.createTransport;
-nodemailer.createTransport = () => ({
-  sendMail: async (message) => {
-    sentMessages.push(message);
-  },
-});
-env.smtpHost = "smtp.test.invalid";
-env.smtpPort = 587;
-env.smtpFrom = "no-reply@test.invalid";
+// OTP email goes through the shared Resend service; capture instead of sending.
+const sentMessages = emailTransport.captured;
+emailTransport.useCaptureForTests();
 const emailService = require("../src/services/emailService");
-nodemailer.createTransport = originalCreateTransport;
 
 const authService = require("../src/services/authService");
 const authController = require("../src/controllers/authController");
@@ -35,15 +22,12 @@ test("development OTP flow logs only on the backend and preserves verification s
     devOtpEnabled: env.devOtpEnabled,
     jwtSecret: env.jwtSecret,
     jwtExpiresIn: env.jwtExpiresIn,
-    smtpHost: env.smtpHost,
-    smtpPort: env.smtpPort,
-    smtpFrom: env.smtpFrom,
   };
   const originalConsoleInfo = console.info;
   const logs = [];
 
   try {
-    await t.test("logs and skips SMTP only in enabled development mode", async () => {
+    await t.test("logs and skips email delivery only in enabled development mode", async () => {
       console.info = (message) => logs.push(message);
       env.nodeEnv = "development";
       env.devOtpEnabled = true;
@@ -70,15 +54,16 @@ test("development OTP flow logs only on the backend and preserves verification s
 
     await t.test("persists a hash and never returns the generated OTP", async () => {
       const originalFindByEmail = userRepository.findByEmail;
-      const originalCreate = otpRepository.create;
+      const originalCreate = otpRepository.issue;
       const originalSendOtp = emailService.sendOtp;
       let savedRecord;
       let deliveredOtp;
       const startedAt = Date.now();
 
       userRepository.findByEmail = async () => ({ id: "customer-1", status: "active" });
-      otpRepository.create = async (record) => {
+      otpRepository.issue = async (record) => {
         savedRecord = record;
+        return { record: { id: "otp-1" } };
       };
       emailService.sendOtp = async (_email, otp) => {
         deliveredOtp = otp;
@@ -100,7 +85,7 @@ test("development OTP flow logs only on the backend and preserves verification s
         assert.ok(savedRecord.expiresAt.getTime() <= Date.now() + 10 * 60 * 1000);
       } finally {
         userRepository.findByEmail = originalFindByEmail;
-        otpRepository.create = originalCreate;
+        otpRepository.issue = originalCreate;
         emailService.sendOtp = originalSendOtp;
       }
     });
@@ -145,6 +130,7 @@ test("development OTP flow logs only on the backend and preserves verification s
       const originalFindLatestPending = otpRepository.findLatestPending;
       const originalIncrementAttempts = otpRepository.incrementAttempts;
       const originalMarkVerified = otpRepository.markVerified;
+      const originalInvalidatePending = otpRepository.invalidatePending;
       const originalFindByEmail = userRepository.findByEmail;
       const originalUpdateLastLogin = userRepository.updateLastLogin;
       const originalSecret = env.jwtSecret;
@@ -172,6 +158,7 @@ test("development OTP flow logs only on the backend and preserves verification s
       otpRepository.markVerified = async () => {
         recordMarkedVerified = true;
       };
+      otpRepository.invalidatePending = async () => {};
       userRepository.findByEmail = async () => customer;
       userRepository.updateLastLogin = async () => customer;
 
@@ -247,6 +234,7 @@ test("development OTP flow logs only on the backend and preserves verification s
         otpRepository.findLatestPending = originalFindLatestPending;
         otpRepository.incrementAttempts = originalIncrementAttempts;
         otpRepository.markVerified = originalMarkVerified;
+        otpRepository.invalidatePending = originalInvalidatePending;
         userRepository.findByEmail = originalFindByEmail;
         userRepository.updateLastLogin = originalUpdateLastLogin;
         env.jwtSecret = originalSecret;
@@ -259,8 +247,6 @@ test("development OTP flow logs only on the backend and preserves verification s
     env.devOtpEnabled = originalEnvironment.devOtpEnabled;
     env.jwtSecret = originalEnvironment.jwtSecret;
     env.jwtExpiresIn = originalEnvironment.jwtExpiresIn;
-    env.smtpHost = originalEnvironment.smtpHost;
-    env.smtpPort = originalEnvironment.smtpPort;
-    env.smtpFrom = originalEnvironment.smtpFrom;
+    emailTransport.setTransportForTests(null);
   }
 });

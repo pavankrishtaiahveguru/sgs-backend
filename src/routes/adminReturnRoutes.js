@@ -7,9 +7,14 @@ const router = express.Router();
 router.get("/", validate(v.listSchema, "query"), controller.adminList);
 router.get("/policy", controller.adminPolicy);
 router.post("/policy", validate(v.policySchema), controller.savePolicy);
+// History is read-only: there is deliberately no way to edit, delete or re-publish a version.
+router.get("/policy/versions", controller.policyHistory);
+router.get("/policy/versions/:version", validate(v.policyVersionParams, "params"), controller.policyVersion);
 router.get("/:id", controller.adminDetail);
 router.post("/:id/approve", validate(v.noteSchema), controller.approve);
 router.post("/:id/reject", validate(v.rejectSchema), controller.reject);
+router.post("/:id/transport-charge", validate(v.transportChargeSchema), controller.transportCharge);
+router.post("/:id/transport-charge/correct", validate(v.transportCorrectionSchema), controller.correctTransportCharge);
 router.post("/:id/shipment", validate(v.shipmentSchema), controller.arrangeShipment);
 router.patch("/:id/shipment", validate(v.shipmentUpdateSchema), controller.updateShipment);
 router.post("/:id/receive", validate(v.noteSchema), controller.confirmReceipt);

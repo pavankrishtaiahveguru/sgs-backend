@@ -45,7 +45,7 @@ module.exports = {
   adminList: asyncHandler(async (req, res) => {
     const [result, stats] = await Promise.all([
       service.adminList(req.query),
-      service.adminStats(req.query.type),
+      service.adminStats(req.query.type, req.query.category),
     ]);
     success(res, "Requests fetched.", { ...result, stats });
   }),
@@ -60,6 +60,20 @@ module.exports = {
   reject: asyncHandler(async (req, res) => {
     success(res, "Request rejected.", {
       request: await service.reject(req.params.id, req.admin, req.body.reason),
+    });
+  }),
+  transportCharge: asyncHandler(async (req, res) => {
+    success(res, "Return transport charge recorded.", {
+      request: await service.recordTransportCharge(req.params.id, req.admin, req.body.amount_paise, req.body.reason),
+    });
+  }),
+  correctTransportCharge: asyncHandler(async (req, res) => {
+    success(res, "Return transport charge corrected.", {
+      request: await service.correctTransportCharge(req.params.id, req.admin, {
+        amountPaise: req.body.amount_paise,
+        expectedPaise: req.body.expected_paise,
+        reason: req.body.reason,
+      }),
     });
   }),
   arrangeShipment: asyncHandler(async (req, res) => {
@@ -121,6 +135,12 @@ module.exports = {
   }),
   adminPolicy: asyncHandler(async (_req, res) => {
     success(res, "Policy fetched.", await service.getAdminPolicy());
+  }),
+  policyHistory: asyncHandler(async (_req, res) => {
+    success(res, "Policy history fetched.", await service.getPolicyHistory());
+  }),
+  policyVersion: asyncHandler(async (req, res) => {
+    success(res, "Policy version fetched.", await service.getPolicyVersion(Number(req.params.version)));
   }),
   savePolicy: asyncHandler(async (req, res) => {
     success(res, "Policy saved.", { policy: await service.savePolicy(req.body, req.admin.id) }, 201);

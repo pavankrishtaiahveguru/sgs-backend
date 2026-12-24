@@ -5,16 +5,78 @@
 // savepoint so a notification problem can never roll back the business
 // operation. A separate dispatcher sends queued rows after commit, so email
 // failures never affect orders, shipments, refunds or returns.
-const { randomUUID } = require("node:crypto");
 const pool = require("../config/database");
 const { env } = require("../config/env");
-const AppError = require("../utils/appError");
 const transport = require("./emailTransport");
 const templates = require("./emailTemplates");
 
 const MAX_ATTEMPTS = 5;
+// Seconds to wait before retrying when Resend refuses for a reason outside the message.
+// Time-sensitive emails that must not be sent late. Age is measured from when the
+// notification was queued (its created_at). Only these templates expire: order,
+// payment, refund, return and exchange emails have no defined expiry and are
+// always sent, however long the queue was blocked. The windows are business
+// rules chosen to match the copy of each email ("out for delivery today", a
+// delivery attempt that "may be attempted again").
+const HOUR = 3600;
+const EXPIRY_RULES = Object.freeze({
+  ORDER_OUT_FOR_DELIVERY: { maxAgeSeconds: 12 * HOUR, label: "out-for-delivery" },
+  REPLACEMENT_OUT_FOR_DELIVERY: { maxAgeSeconds: 12 * HOUR, label: "out-for-delivery" },
+  DELIVERY_FAILED: { maxAgeSeconds: 24 * HOUR, label: "delivery-attempt-failed" },
+  REPLACEMENT_DELIVERY_FAILED: { maxAgeSeconds: 24 * HOUR, label: "delivery-attempt-failed" },
+});
+const EXPIRY_KEYS = Object.keys(EXPIRY_RULES);
+const EXPIRY_SECONDS = EXPIRY_KEYS.map((key) => EXPIRY_RULES[key].maxAgeSeconds);
+// SQL fragment: true when the row's template has a rule and the row is past it.
+// Uses the database clock so every worker agrees.
+const expiredCondition = (alias, keys, seconds) =>
+  `EXISTS (SELECT 1 FROM unnest(${keys}::text[], ${seconds}::int[]) AS rule(key, max_age)
+           WHERE rule.key = ${alias}.template_key
+             AND ${alias}.created_at + rule.max_age * INTERVAL '1 second' <= NOW())`;
+
+const BLOCKED_RETRY_SECONDS = { ERATELIMIT: 60, EQUOTA: 3600, EAUTH: 1800, ESENDER: 1800, EMAIL_NOT_CONFIGURED: 1800 };
 const STAGE_RANK = { ORDER_PLACED: 0, CONFIRMED: 1, PROCESSING: 2, SHIPPED: 3, OUT_FOR_DELIVERY: 4, DELIVERED: 5 };
 const CARRIER_LABELS = { DELHIVERY: "Delhivery Surface", DTDC: "DTDC Standard", RAPIDO: "Rapido (local delivery)" };
+
+const CATEGORY_LABELS = {
+  WRONG_DAMAGED: "Wrong or damaged item",
+  CUSTOMER_RETURN: "Return",
+  EXCHANGE: "Exchange",
+};
+const ISSUE_LABELS = {
+  WRONG_ITEM: "Wrong item received",
+  DAMAGED_ITEM: "Damaged item received",
+  DEFECTIVE_ITEM: "Defective product received",
+};
+
+// Request times are stored in UTC and shown to customers in Indian time.
+function formatInstant(value) {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return `${new Intl.DateTimeFormat("en-IN", {
+    day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata",
+  }).format(date)} IST`;
+}
+
+// Customer-facing rows built only from the stored calculation snapshot.
+function breakdownRows(calc) {
+  if (!calc || typeof calc !== "object") return [];
+  const rows = [["Item amount", paise(calc.original_item_paise)]];
+  if (calc.allocated_discount_paise > 0) rows.push(["Discount allocated", `- ${paise(calc.allocated_discount_paise)}`]);
+  if (calc.status !== "COMPUTED") {
+    rows.push(["Final refund", "Will be confirmed by our team"]);
+    return rows;
+  }
+  if (calc.transport_payer === "STORE") {
+    if (calc.recorded_transport_charge_paise > 0) rows.push(["Transport paid by SGS", paise(calc.recorded_transport_charge_paise)]);
+    rows.push(["Customer transport deduction", paise(0)]);
+  } else {
+    rows.push(["Return transport deduction", `- ${paise(calc.customer_transport_deduction_paise)}`]);
+  }
+  rows.push(["Final refund amount", paise(calc.final_refund_paise)]);
+  return rows;
+}
 
 const inr = (value) =>
   new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(Number(value) || 0);
@@ -44,18 +106,19 @@ async function guarded(client, work) {
 }
 
 let kickTimer = null;
+let autoProcess = true;
+// Tests turn the post-enqueue background run off so an unfiltered run cannot
+// claim rows that belong to other tests; production leaves it on.
+function setAutoProcessForTests(enabled) {
+  autoProcess = Boolean(enabled);
+}
 function kick() {
-  if (kickTimer) return;
+  if (!autoProcess || kickTimer) return;
   kickTimer = setTimeout(() => {
     kickTimer = null;
     processDue().catch(() => {});
   }, 750);
   kickTimer.unref?.();
-}
-
-async function templateEnabled(key, client = pool) {
-  const { rows } = await client.query("SELECT enabled FROM email_templates WHERE template_key = $1", [key]);
-  return rows[0] ? rows[0].enabled : true;
 }
 
 async function customerEmailForOrder(orderId, client) {
@@ -79,7 +142,6 @@ async function enqueue(client, { key, template, recipientType = "CUSTOMER", orde
   } else {
     skip = "NO_RECIPIENT";
   }
-  if (!skip && !(await templateEnabled(template, client))) skip = "TEMPLATE_DISABLED";
   const { rows } = await client.query(
     `INSERT INTO email_notifications (
        idempotency_key, template_key, recipient_type, recipient_email, order_id,
@@ -238,7 +300,10 @@ async function onReturnEvent(client, event) {
       template = event.toStatus === "INSPECTION_APPROVED" ? "INSPECTION_APPROVED" : event.toStatus === "INSPECTION_REJECTED" ? "INSPECTION_REJECTED" : null;
     }
     if (!template) return; // internal/unmapped events never email
-    const { rows } = await client.query("SELECT order_id FROM return_requests WHERE id = $1", [event.requestId]);
+    const { rows } = await client.query(
+      "SELECT order_id, refund_calculation FROM return_requests WHERE id = $1",
+      [event.requestId],
+    );
     if (!rows[0]) return;
     const orderId = rows[0].order_id;
     const base = { orderId, requestId: event.requestId };
@@ -254,7 +319,13 @@ async function onReturnEvent(client, event) {
       );
       key = `request:${event.requestId}:${event.eventType}:${counted[0].n}`;
     }
-    const context = template === "REQUEST_APPROVED" && event.customerVisible !== false && event.note ? { note: event.note } : {};
+    const context = {};
+    if (template === "REQUEST_APPROVED") {
+      if (event.customerVisible !== false && event.note) context.note = event.note;
+      // The refund arithmetic as it stood at approval, so a later change never
+      // rewrites what the customer was told.
+      if (rows[0].refund_calculation) context.refund_calculation = rows[0].refund_calculation;
+    }
     await enqueue(client, { ...base, refundId, key, template, context });
     if (template === "REQUEST_RECEIVED") {
       await enqueue(client, { ...base, key: `${key}:admin`, template: "ADMIN_REQUEST_RECEIVED", recipientType: "ADMIN" });
@@ -274,6 +345,7 @@ async function loadContext(row) {
   if (row.request_id) {
     const { rows } = await pool.query(
       `SELECT r.reference, r.request_type, r.rejection_reason, r.replacement_order_id, r.order_id,
+              r.request_category, r.issue_type, r.requested_at, r.admin_decision_at,
               ro.order_number AS replacement_order_number
        FROM return_requests r LEFT JOIN orders ro ON ro.id = r.replacement_order_id WHERE r.id = $1`,
       [row.request_id],
@@ -284,6 +356,12 @@ async function loadContext(row) {
       ctx.request_type = request.request_type;
       ctx.rejection_reason = request.rejection_reason || undefined;
       ctx.replacement_order_number = request.replacement_order_number || undefined;
+      ctx.category = request.request_category || undefined;
+      ctx.category_label = CATEGORY_LABELS[request.request_category] || undefined;
+      ctx.issue_label = ISSUE_LABELS[request.issue_type] || undefined;
+      ctx.submitted_at_text = formatInstant(request.requested_at);
+      ctx.decision_at_text = formatInstant(request.admin_decision_at);
+      if (ctx.refund_calculation) ctx.breakdown_rows = breakdownRows(ctx.refund_calculation);
     }
   }
   if (orderId) {
@@ -367,30 +445,21 @@ async function loadContext(row) {
 
 function redact(message) {
   let text = String(message || "Unknown error");
-  for (const secret of [env.smtpPassword, env.smtpUser]) {
+  for (const secret of [env.resendApiKey]) {
     if (secret && secret.length > 3) text = text.split(secret).join("[redacted]");
   }
+  text = text.replace(/\bre_[A-Za-z0-9_]{8,}/g, "[redacted]");
   return text.replace(/\s+/g, " ").slice(0, 300);
 }
 
-async function overridesFor(key) {
-  const { rows } = await pool.query("SELECT enabled, subject, intro FROM email_templates WHERE template_key = $1", [key]);
-  return rows[0] || { enabled: true, subject: null, intro: null };
-}
-
 async function sendOne(row) {
-  const override = await overridesFor(row.template_key);
-  if (!override.enabled) {
-    await pool.query("UPDATE email_notifications SET status='SKIPPED', skip_reason='TEMPLATE_DISABLED', locked_until=NULL, updated_at=NOW() WHERE id=$1", [row.id]);
-    return "SKIPPED";
-  }
   if (!row.recipient_email) {
     await pool.query("UPDATE email_notifications SET status='SKIPPED', skip_reason='NO_RECIPIENT', locked_until=NULL, updated_at=NOW() WHERE id=$1", [row.id]);
     return "SKIPPED";
   }
   let rendered;
   try {
-    rendered = templates.render(row.template_key, await loadContext(row), { subject: override.subject, intro: override.intro });
+    rendered = templates.render(row.template_key, await loadContext(row));
   } catch (error) {
     await pool.query(
       "UPDATE email_notifications SET status='FAILED', skip_reason='RENDER_ERROR', attempts=$2, last_error=$3, locked_until=NULL, updated_at=NOW() WHERE id=$1",
@@ -398,11 +467,22 @@ async function sendOne(row) {
     );
     return "FAILED";
   }
+  // Final check immediately before sending, against the database clock: a row
+  // claimed just before its deadline (or retried after a long outage) is
+  // expired here instead of being sent late.
+  if (await expireStale(row.id)) return "EXPIRED";
   try {
-    const result = await Promise.race([
-      transport.send({ to: row.recipient_email, subject: rendered.subject, html: rendered.html, text: rendered.text }),
-      new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error("Email provider timed out."), { code: "ETIMEDOUT" })), 30_000).unref?.()),
-    ]);
+    // The row id is the Resend idempotency key: if an attempt times out after
+    // Resend already accepted the message, the retry returns the original result
+    // instead of sending a second email (Resend keeps keys for 24 hours, longer
+    // than the whole backoff schedule).
+    const result = await transport.send({
+      to: row.recipient_email,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+      idempotencyKey: `sgs-notification-${row.id}`,
+    });
     await pool.query(
       `UPDATE email_notifications SET status='ACCEPTED', subject=$2, provider=$3, provider_message_id=$4,
               sent_at=NOW(), last_error=NULL, locked_until=NULL, updated_at=NOW() WHERE id=$1`,
@@ -410,165 +490,119 @@ async function sendOne(row) {
     );
     return "ACCEPTED";
   } catch (error) {
+    const lastError = redact(`${error.code || error.name}: ${error.message}`);
+    const kind = error.kind || "TRANSIENT";
+    if (kind === "PERMANENT" || kind === "DUPLICATE_RISK") {
+      // Retrying cannot help (rejected message) or could send a duplicate.
+      await pool.query(
+        `UPDATE email_notifications SET status='FAILED', subject=$2, last_error=$3, attempts=$4,
+                skip_reason=$5, locked_until=NULL, updated_at=NOW() WHERE id=$1`,
+        [row.id, rendered.subject, lastError, MAX_ATTEMPTS, kind === "PERMANENT" ? "PROVIDER_REJECTED" : "DUPLICATE_RISK"],
+      );
+      return "FAILED";
+    }
+    if (kind === "BLOCKED") {
+      // Credentials, sender domain, quota or rate limit: the message is fine and
+      // the attempt is not counted, so notifications wait until it is fixed.
+      const delaySeconds = Math.min(
+        Math.max(error.retryAfterSeconds || BLOCKED_RETRY_SECONDS[error.code] || 1800, 60),
+        6 * 3600,
+      );
+      await pool.query(
+        `UPDATE email_notifications SET status='FAILED', subject=$2, last_error=$3, attempts=$4, locked_until=NULL,
+                next_attempt_at = NOW() + ($5 || ' seconds')::interval, updated_at=NOW() WHERE id=$1`,
+        [row.id, rendered.subject, lastError, Math.max(row.attempts - 1, 0), String(delaySeconds)],
+      );
+      return "FAILED";
+    }
     const attempts = row.attempts; // already incremented when claimed
     const delaySeconds = Math.min(60 * 2 ** (attempts - 1), 6 * 3600);
     await pool.query(
       `UPDATE email_notifications SET status='FAILED', subject=$2, last_error=$3, locked_until=NULL,
               next_attempt_at = NOW() + ($4 || ' seconds')::interval, updated_at=NOW() WHERE id=$1`,
-      [row.id, rendered.subject, redact(`${error.code || error.name}: ${error.message}`), String(delaySeconds)],
+      [row.id, rendered.subject, lastError, String(delaySeconds)],
     );
     return "FAILED";
   }
 }
 
+// Marks one claimed row EXPIRED if it is past its template's deadline. The
+// UPDATE only matches a row still PROCESSING, so it can never touch a row another
+// worker finished.
+async function expireStale(id) {
+  const { rows } = await pool.query(
+    `UPDATE email_notifications n
+        SET status='EXPIRED', skip_reason='EXPIRED_TIME_SENSITIVE', locked_until=NULL, updated_at=NOW(),
+            last_error = LEFT(
+              CASE WHEN n.last_error IS NULL THEN rule.reason
+                   ELSE rule.reason || ' Last provider error: ' || n.last_error END, 300)
+       FROM (SELECT key, max_age, 'Not sent: this ' || label || ' notice expired after ' ||
+                    (max_age / 3600) || ' hours in the queue.' AS reason
+               FROM unnest($2::text[], $3::int[], $4::text[]) AS r(key, max_age, label)) AS rule
+      WHERE n.id = $1 AND n.status = 'PROCESSING' AND rule.key = n.template_key
+        AND n.created_at + rule.max_age * INTERVAL '1 second' <= NOW()
+      RETURNING n.id`,
+    [id, EXPIRY_KEYS, EXPIRY_SECONDS, EXPIRY_KEYS.map((key) => EXPIRY_RULES[key].label)],
+  );
+  return rows.length > 0;
+}
+
+// Expires queued rows already past their deadline, in one atomic statement. It
+// only touches rows nobody is processing (PENDING/FAILED, or PROCESSING with a
+// lapsed lock), so it cannot race a worker that is mid-send; that worker runs
+// the final check in sendOne. Runs even when Resend is not configured, so
+// history is accurate and an outage never turns into late emails.
+async function expireStaleQueued({ orderIds = null } = {}) {
+  const { rowCount } = await pool.query(
+    `UPDATE email_notifications n
+        SET status='EXPIRED', skip_reason='EXPIRED_TIME_SENSITIVE', locked_until=NULL, updated_at=NOW(),
+            last_error = LEFT(
+              CASE WHEN n.last_error IS NULL THEN rule.reason
+                   ELSE rule.reason || ' Last provider error: ' || n.last_error END, 300)
+       FROM (SELECT key, max_age, 'Not sent: this ' || label || ' notice expired after ' ||
+                    (max_age / 3600) || ' hours in the queue.' AS reason
+               FROM unnest($1::text[], $2::int[], $3::text[]) AS r(key, max_age, label)) AS rule
+      WHERE rule.key = n.template_key
+        AND n.created_at + rule.max_age * INTERVAL '1 second' <= NOW()
+        AND ($4::uuid[] IS NULL OR n.order_id = ANY($4::uuid[]))
+        AND (n.status IN ('PENDING','FAILED') OR (n.status = 'PROCESSING' AND n.locked_until < NOW()))`,
+    [EXPIRY_KEYS, EXPIRY_SECONDS, EXPIRY_KEYS.map((key) => EXPIRY_RULES[key].label), orderIds],
+  );
+  return rowCount;
+}
+
 // `orderIds` (tests) limits the run to those orders so parallel test processes
 // sharing one database never send each other's queued rows.
 async function processDue({ limit = 20, orderIds = null } = {}) {
+  const expired = await expireStaleQueued({ orderIds });
   // Without a configured provider rows stay queued (attempts are not burned);
-  // the admin page shows the provider as not configured.
+  // they are sent as soon as Resend is configured, unless they have expired.
   if (!transport.status().configured) {
-    return { processed: 0, accepted: 0, failed: 0, skipped: 0 };
+    return { processed: 0, accepted: 0, failed: 0, skipped: 0, expired };
   }
   const { rows } = await pool.query(
     `UPDATE email_notifications SET status='PROCESSING', attempts=attempts+1,
             locked_until = NOW() + INTERVAL '2 minutes', updated_at = NOW()
      WHERE id IN (
-       SELECT id FROM email_notifications
-       WHERE ($3::uuid[] IS NULL OR order_id = ANY($3::uuid[]))
-         AND ((status IN ('PENDING','FAILED') AND next_attempt_at <= NOW() AND attempts < $2
-              AND COALESCE(skip_reason,'') <> 'RENDER_ERROR')
-          OR (status = 'PROCESSING' AND locked_until < NOW() AND attempts < $2))
-       ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED
+       SELECT n.id FROM email_notifications n
+       WHERE ($3::uuid[] IS NULL OR n.order_id = ANY($3::uuid[]))
+         AND ((n.status IN ('PENDING','FAILED') AND n.next_attempt_at <= NOW() AND n.attempts < $2
+              AND COALESCE(n.skip_reason,'') <> 'RENDER_ERROR')
+          OR (n.status = 'PROCESSING' AND n.locked_until < NOW() AND n.attempts < $2))
+         AND NOT ${expiredCondition("n", "$4", "$5")}
+       ORDER BY n.created_at LIMIT $1 FOR UPDATE SKIP LOCKED
      ) RETURNING *`,
-    [limit, MAX_ATTEMPTS, orderIds],
+    [limit, MAX_ATTEMPTS, orderIds, EXPIRY_KEYS, EXPIRY_SECONDS],
   );
-  const results = { processed: rows.length, accepted: 0, failed: 0, skipped: 0 };
+  const results = { processed: rows.length, accepted: 0, failed: 0, skipped: 0, expired };
   for (const row of rows) {
     const outcome = await sendOne(row);
     if (outcome === "ACCEPTED") results.accepted += 1;
     else if (outcome === "FAILED") results.failed += 1;
+    else if (outcome === "EXPIRED") results.expired += 1;
     else results.skipped += 1;
   }
   return results;
-}
-
-/* ---------------------------------- admin ---------------------------------- */
-
-async function listTemplates() {
-  const { rows } = await pool.query("SELECT template_key, enabled, subject, intro, updated_at FROM email_templates");
-  const byKey = new Map(rows.map((r) => [r.template_key, r]));
-  return Object.entries(templates.TEMPLATES).map(([key, def]) => {
-    const row = byKey.get(key);
-    return {
-      key,
-      label: def.label,
-      group: def.group,
-      audience: def.admin ? "ADMIN" : "CUSTOMER",
-      enabled: row ? row.enabled : true,
-      default_subject: def.subject,
-      default_intro: def.intro,
-      subject: row?.subject || null,
-      intro: row?.intro || null,
-      updated_at: row?.updated_at || null,
-    };
-  });
-}
-
-async function updateTemplate(key, { enabled, subject, intro }, adminId) {
-  if (!templates.TEMPLATES[key]) throw new AppError("Unknown template.", 404);
-  const clean = (value, max, label) => {
-    if (value === null || value === undefined || value === "") return null;
-    const problem = templates.validateCopy(value.trim(), { max });
-    if (problem) throw new AppError(`${label}: ${problem}`, 400);
-    return value.trim();
-  };
-  const nextSubject = clean(subject, 200, "Subject");
-  const nextIntro = clean(intro, 1000, "Message");
-  await pool.query(
-    `INSERT INTO email_templates (template_key, enabled, subject, intro, updated_by, updated_at)
-     VALUES ($1,$2,$3,$4,$5,NOW())
-     ON CONFLICT (template_key) DO UPDATE SET enabled=$2, subject=$3, intro=$4, updated_by=$5, updated_at=NOW()`,
-    [key, enabled !== false, nextSubject, nextIntro, adminId],
-  );
-  return (await listTemplates()).find((t) => t.key === key);
-}
-
-async function preview(key, draft = {}) {
-  if (!templates.TEMPLATES[key]) throw new AppError("Unknown template.", 404);
-  const saved = await overridesFor(key);
-  const pick = (value, fallback, max, label) => {
-    const text = value === undefined ? fallback : value;
-    if (!text) return null;
-    const problem = templates.validateCopy(text, { max });
-    if (problem) throw new AppError(`${label}: ${problem}`, 400);
-    return text;
-  };
-  return templates.render(key, templates.SAMPLE_CONTEXT, {
-    subject: pick(draft.subject, saved.subject, 200, "Subject"),
-    intro: pick(draft.intro, saved.intro, 1000, "Message"),
-  });
-}
-
-async function sendTest(key, to, adminId, draft = {}) {
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(to || "")) || to.length > 254) {
-    throw new AppError("Enter a valid test email address.", 400);
-  }
-  if (!transport.status().configured) throw new AppError("Email delivery is not configured (SMTP settings missing).", 409);
-  const rendered = await preview(key, draft);
-  const id = randomUUID();
-  await pool.query(
-    `INSERT INTO email_notifications (idempotency_key, template_key, recipient_type, recipient_email, subject, status, attempts)
-     VALUES ($1,$2,'TEST',$3,$4,'PROCESSING',1)`,
-    [`test:${id}`, key, to, rendered.subject],
-  );
-  try {
-    const result = await transport.send({ to, subject: `[TEST] ${rendered.subject}`, html: rendered.html, text: rendered.text });
-    await pool.query(
-      "UPDATE email_notifications SET status='ACCEPTED', provider=$2, provider_message_id=$3, sent_at=NOW(), updated_at=NOW() WHERE idempotency_key=$1",
-      [`test:${id}`, result.provider || null, result.messageId || null],
-    );
-    return { status: "ACCEPTED", provider: result.provider, note: "Accepted by the email provider. Delivery to the inbox is not confirmed." };
-  } catch (error) {
-    await pool.query("UPDATE email_notifications SET status='FAILED', last_error=$2, updated_at=NOW() WHERE idempotency_key=$1", [`test:${id}`, redact(`${error.code || error.name}: ${error.message}`)]);
-    throw new AppError("The test email could not be sent. Check the email provider configuration.", 502);
-  }
-}
-
-async function listNotifications({ status, template, search, page = 1, limit = 25 }) {
-  const params = [];
-  const where = [];
-  if (status) { params.push(status); where.push(`n.status = $${params.length}`); }
-  if (template) { params.push(template); where.push(`n.template_key = $${params.length}`); }
-  if (search) {
-    params.push(`%${search}%`);
-    where.push(`(o.order_number ILIKE $${params.length} OR r.reference ILIKE $${params.length} OR n.recipient_email ILIKE $${params.length})`);
-  }
-  const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const { rows } = await pool.query(
-    `SELECT n.id, n.template_key, n.recipient_type, n.recipient_email, n.subject, n.status, n.skip_reason,
-            n.attempts, n.last_error, n.provider, n.provider_message_id, n.created_at, n.sent_at, n.next_attempt_at,
-            o.order_number, r.reference AS request_reference, n.refund_id
-     FROM email_notifications n
-     LEFT JOIN orders o ON o.id = n.order_id
-     LEFT JOIN return_requests r ON r.id = n.request_id
-     ${whereSql} ORDER BY n.created_at DESC LIMIT ${Number(limit)} OFFSET ${(Number(page) - 1) * Number(limit)}`,
-    params,
-  );
-  const { rows: counts } = await pool.query("SELECT status, COUNT(*)::INTEGER AS n FROM email_notifications GROUP BY status");
-  return { notifications: rows, counts: Object.fromEntries(counts.map((c) => [c.status, c.n])), provider: transport.status() };
-}
-
-async function retry(id) {
-  const { rows } = await pool.query(
-    `UPDATE email_notifications SET status='PENDING', attempts=0, next_attempt_at=NOW(), last_error=NULL,
-            skip_reason=NULL, updated_at=NOW()
-     WHERE id=$1 AND recipient_type <> 'TEST' AND (status='FAILED' OR (status='SKIPPED' AND skip_reason = 'TEMPLATE_DISABLED'))
-     RETURNING id`,
-    [id],
-  );
-  if (!rows[0]) throw new AppError("Only failed or disabled notifications can be retried.", 409);
-  kick();
-  return { id: rows[0].id, status: "PENDING" };
 }
 
 module.exports = {
@@ -579,12 +613,8 @@ module.exports = {
   onPaymentFailed,
   onReturnEvent,
   classifyCourierException,
+  EXPIRY_RULES,
   processDue,
   kick,
-  listTemplates,
-  updateTemplate,
-  preview,
-  sendTest,
-  listNotifications,
-  retry,
+  setAutoProcessForTests,
 };

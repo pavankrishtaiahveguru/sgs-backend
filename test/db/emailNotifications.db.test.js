@@ -53,8 +53,11 @@ function register() {
   const notif = require("../../src/services/notificationService");
   const transport = require("../../src/services/emailTransport");
   const templates = require("../../src/services/emailTemplates");
+  const { env } = require("../../src/config/env");
   const orders = require("../../src/repositories/orderRepository");
   const tracking = require("../../src/repositories/orderTrackingRepository");
+
+  notif.setAutoProcessForTests(false); // tests drain their own orders explicitly
 
   const sfx = randomBytes(4).toString("hex");
   const mobile = `9${String(parseInt(sfx, 16)).padStart(9, "0").slice(-9)}`;
@@ -128,16 +131,12 @@ function register() {
     await pool.end();
   });
 
-  test("every template renders text and HTML; admin copy is validated and escaped", () => {
+  test("every template renders fixed text and HTML; dynamic values are escaped", () => {
     for (const key of Object.keys(templates.TEMPLATES)) {
       const out = templates.render(key, templates.SAMPLE_CONTEXT);
       assert.ok(out.subject && out.html.includes("<table") && out.text.length > 20, key);
-      assert.equal(/\{\{|undefined/.test(out.html + out.text), false, key);
+      assert.equal(/\{\{|undefined|null/.test(out.html + out.text), false, key);
     }
-    assert.ok(templates.validateCopy("<script>alert(1)</script>", { max: 200 }));
-    assert.ok(templates.validateCopy("Visit http://evil.test now", { max: 200 }));
-    assert.ok(templates.validateCopy("Hello {{secret}}", { max: 200 }));
-    assert.equal(templates.validateCopy("Hi {{customer_name}}, thanks for {{order_number}}.", { max: 200 }), null);
     const xss = templates.render("ORDER_SHIPPED", { ...templates.SAMPLE_CONTEXT, customer_name: "<img src=x onerror=1>" });
     assert.equal(xss.html.includes("<img src=x"), false);
     assert.equal(/\+91|@/.test(templates.render("ORDER_PLACED", templates.SAMPLE_CONTEXT).html), true);
@@ -275,39 +274,41 @@ function register() {
     assert.equal(/tracking (number|id)/i.test(shipped.text), false);
   });
 
-  test("missing recipient, disabled template and disabled email are recorded as skipped, never sent", async () => {
+  test("a missing recipient is recorded as skipped and never sent", async () => {
     const guest = await makeOrder({ userId: null });
     await setStatus(guest, "PROCESSING");
     await history(guest, "PROCESSING", "ADMIN");
     assert.deepEqual(await rows(guest), [{ template_key: "ORDER_PROCESSING", status: "SKIPPED", skip_reason: "NO_RECIPIENT", recipient_type: "CUSTOMER" }]);
-    await notif.updateTemplate("ORDER_SHIPPED", { enabled: false }, admin.id);
-    const order = await makeOrder();
-    await setStatus(order, "SHIPPED");
-    await history(order, "SHIPPED", "ADMIN");
-    assert.equal((await rows(order))[0].skip_reason, "TEMPLATE_DISABLED");
     await drain();
-    assert.equal(transport.captured.filter((m) => m.html.includes(order.order_number)).length, 0);
-    await notif.updateTemplate("ORDER_SHIPPED", { enabled: true }, admin.id);
+    assert.equal(transport.captured.filter((m) => m.html.includes(guest.order_number)).length, 0);
   });
 
-  test("template editing: safe copy is applied, unsafe copy is rejected", async () => {
-    await notif.updateTemplate("ORDER_PROCESSING", { enabled: true, subject: "Packing {{order_number}}", intro: "Hi {{customer_name}}, we are packing your order." }, admin.id);
-    await assert.rejects(notif.updateTemplate("ORDER_PROCESSING", { subject: "<b>x</b>" }, admin.id), { statusCode: 400 });
-    await assert.rejects(notif.updateTemplate("ORDER_PROCESSING", { intro: "Hi {{password}}" }, admin.id), { statusCode: 400 });
-    await assert.rejects(notif.updateTemplate("NOPE", {}, admin.id), { statusCode: 404 });
-    const order = await makeOrder();
-    await setStatus(order, "PROCESSING");
-    await history(order, "PROCESSING", "ADMIN");
-    await drain();
-    const mail = transport.captured.find((m) => m.subject.startsWith("Packing"));
-    assert.ok(mail && mail.subject.includes(order.order_number) && mail.html.includes("we are packing your order"));
-    const preview = await notif.preview("ORDER_PROCESSING", { intro: "Draft for {{customer_name}}" });
-    assert.ok(preview.html.includes("Draft for"));
-    assert.equal(preview.html.includes(email), false);
-    await notif.updateTemplate("ORDER_PROCESSING", { enabled: true, subject: null, intro: null }, admin.id);
+  test("legacy email_templates rows are ignored: copy and sending are fixed in code", async () => {
+    await pool.query(
+      `INSERT INTO email_templates (template_key, enabled, subject, intro) VALUES
+         ('ORDER_SHIPPED', FALSE, 'Hacked {{order_number}}', 'Edited intro'),
+         ('ORDER_PROCESSING', TRUE, 'Packing {{order_number}}', 'Edited intro')
+       ON CONFLICT (template_key) DO UPDATE SET enabled=EXCLUDED.enabled, subject=EXCLUDED.subject, intro=EXCLUDED.intro`,
+    );
+    try {
+      const order = await makeOrder();
+      await setStatus(order, "PROCESSING");
+      await history(order, "PROCESSING", "ADMIN");
+      await setStatus(order, "SHIPPED");
+      await history(order, "SHIPPED", "ADMIN");
+      assert.deepEqual((await rows(order)).map((r) => r.status), ["PENDING", "PENDING"]);
+      await drain();
+      const mails = transport.captured.filter((m) => m.html.includes(order.order_number));
+      assert.equal(mails.length, 2);
+      assert.ok(mails.every((m) => !/Hacked|Packing|Edited/.test(m.subject + m.html + m.text)));
+      assert.ok(mails.some((m) => m.subject === `We're preparing your order ${order.order_number}`));
+      assert.ok(mails.some((m) => m.subject === `Your order ${order.order_number} has been shipped`));
+    } finally {
+      await pool.query("DELETE FROM email_templates");
+    }
   });
 
-  test("provider timeout / SMTP auth failure: stored FAILED, backoff, retry succeeds, business state untouched", async () => {
+  test("provider failure (unclassified error): stored FAILED, automatic backoff retries succeed, business state untouched", async () => {
     const order = await makeOrder();
     transport.setTransportForTests(async () => { throw Object.assign(new Error("Invalid login: 535 5.7.8 hunter2"), { code: "EAUTH" }); });
     await setStatus(order, "PROCESSING");
@@ -322,18 +323,375 @@ function register() {
     // not due yet: a worker run does nothing
     assert.equal((await notif.processDue({ orderIds: mine })).processed, 0);
     transport.setTransportForTests(async () => { throw Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }); });
-    await notif.retry(row.id);
+    await pool.query("UPDATE email_notifications SET next_attempt_at = NOW() WHERE id=$1", [row.id]); // backoff elapsed
     await drain();
     row = await one("SELECT * FROM email_notifications WHERE id=$1", [row.id]);
     assert.match(row.last_error, /ETIMEDOUT/);
+    assert.equal(row.attempts, 2);
     transport.useCaptureForTests();
-    await notif.retry(row.id);
+    await pool.query("UPDATE email_notifications SET next_attempt_at = NOW() WHERE id=$1", [row.id]);
     await drain();
     row = await one("SELECT * FROM email_notifications WHERE id=$1", [row.id]);
     assert.equal(row.status, "ACCEPTED");
     assert.ok(row.provider_message_id && row.sent_at);
     assert.equal(row.last_error, null);
-    await assert.rejects(notif.retry(row.id), { statusCode: 409 });
+    // an accepted notification is never sent again
+    await drain();
+    assert.equal(transport.captured.filter((m) => m.html.includes(order.order_number)).length, 1);
+  });
+
+  // ---- Resend delivery semantics (fake Resend client, no network) ----
+  const resendOk = (id) => ({ data: { id }, error: null, headers: {} });
+  const resendFail = (name, statusCode, headers = {}) => ({ data: null, error: { name, statusCode, message: `${name} (test)` }, headers });
+  function useFakeResend(respond) {
+    const calls = [];
+    transport.setTransportForTests(null);
+    transport.setClientForTests({
+      emails: { send: async (payload, options) => { calls.push({ payload, options }); return respond(calls.length, payload, options); } },
+    });
+    return calls;
+  }
+  async function processingOrderRow() {
+    const order = await makeOrder();
+    await setStatus(order, "PROCESSING");
+    await history(order, "PROCESSING", "ADMIN");
+    const row = await one("SELECT * FROM email_notifications WHERE order_id=$1", [order.id]);
+    return { order, row };
+  }
+  const reload = (id) => one("SELECT * FROM email_notifications WHERE id=$1", [id]);
+  const makeDue = (id) => pool.query("UPDATE email_notifications SET next_attempt_at = NOW() WHERE id=$1", [id]);
+
+  test.describe("Resend delivery", () => {
+    const saved = {};
+    test.beforeEach(() => {
+      Object.assign(saved, { key: env.resendApiKey, from: env.resendFromEmail, name: env.resendFromName });
+      env.resendApiKey = "re_db_test_key_not_real_123";
+      env.resendFromEmail = "orders@shop.example.test";
+    });
+    test.afterEach(() => {
+      env.resendApiKey = saved.key;
+      env.resendFromEmail = saved.from;
+      env.resendFromName = saved.name;
+      transport.resetClientForTests();
+    });
+
+    test("acceptance stores the Resend id and sender/recipient, and is never recorded as delivered", async () => {
+      const calls = useFakeResend(() => resendOk("re_msg_111"));
+      const { order, row } = await processingOrderRow();
+      await drain();
+      const done = await reload(row.id);
+      assert.equal(done.status, "ACCEPTED");
+      assert.equal(done.provider, "resend");
+      assert.equal(done.provider_message_id, "re_msg_111");
+      assert.ok(done.sent_at);
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0].payload.to, [email]);
+      assert.equal(calls[0].payload.from, "Shringar General Store <orders@shop.example.test>");
+      assert.ok(calls[0].payload.html.includes(order.order_number) && calls[0].payload.text.includes(order.order_number));
+      assert.equal(calls[0].options.idempotencyKey, `sgs-notification-${row.id}`);
+      assert.equal(JSON.stringify(done).includes("re_db_test_key"), false);
+    });
+
+    test("a timeout/network failure is retried with the SAME idempotency key, so no duplicate email", async () => {
+      const calls = useFakeResend((n) => (n === 1 ? resendFail("application_error", null) : resendOk("re_msg_222")));
+      const { row } = await processingOrderRow();
+      await drain();
+      let current = await reload(row.id);
+      assert.equal(current.status, "FAILED");
+      assert.equal(current.attempts, 1);
+      assert.ok(new Date(current.next_attempt_at) > new Date());
+      await makeDue(row.id);
+      await drain();
+      current = await reload(row.id);
+      assert.equal(current.status, "ACCEPTED");
+      assert.equal(current.attempts, 2);
+      assert.equal(current.provider_message_id, "re_msg_222");
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].options.idempotencyKey, calls[1].options.idempotencyKey);
+    });
+
+    test("invalid API key, unverified sender and rate limits keep the email queued without using attempts", async () => {
+      let response = resendFail("invalid_api_key", 401);
+      useFakeResend(() => response);
+      const { row } = await processingOrderRow();
+      await drain();
+      let current = await reload(row.id);
+      assert.equal(current.status, "FAILED");
+      assert.equal(current.attempts, 0);
+      assert.match(current.last_error, /EAUTH/);
+      assert.ok(new Date(current.next_attempt_at) > new Date());
+      assert.equal((await notif.processDue({ orderIds: mine })).processed, 0); // not due yet
+
+      response = resendFail("validation_error", 403);
+      await makeDue(row.id);
+      await drain();
+      current = await reload(row.id);
+      assert.equal(current.attempts, 0);
+      assert.match(current.last_error, /ESENDER/);
+
+      response = resendFail("rate_limit_exceeded", 429, { "retry-after": "120" });
+      await makeDue(row.id);
+      await drain();
+      current = await reload(row.id);
+      assert.equal(current.attempts, 0);
+      assert.match(current.last_error, /ERATELIMIT/);
+      const waitSeconds = (new Date(current.next_attempt_at) - Date.now()) / 1000;
+      assert.ok(waitSeconds > 90 && waitSeconds <= 125, `retry-after honoured (${waitSeconds}s)`);
+
+      response = resendOk("re_msg_333"); // key fixed / limit cleared
+      await makeDue(row.id);
+      await drain();
+      current = await reload(row.id);
+      assert.equal(current.status, "ACCEPTED");
+      assert.equal(current.attempts, 1);
+      assert.equal(current.last_error, null);
+    });
+
+    test("a rejected message and a duplicate-risk response stop immediately and are never retried", async () => {
+      let response = resendFail("validation_error", 422);
+      const calls = useFakeResend(() => response);
+      const rejected = await processingOrderRow();
+      await drain();
+      let current = await reload(rejected.row.id);
+      assert.equal(current.status, "FAILED");
+      assert.equal(current.skip_reason, "PROVIDER_REJECTED");
+      assert.equal(current.attempts, notif.MAX_ATTEMPTS);
+      await makeDue(rejected.row.id);
+      await drain();
+      assert.equal(calls.length, 1);
+
+      response = resendFail("invalid_idempotent_request", 409);
+      const risky = await processingOrderRow();
+      await drain();
+      current = await reload(risky.row.id);
+      assert.equal(current.skip_reason, "DUPLICATE_RISK");
+      await makeDue(risky.row.id);
+      await drain();
+      assert.equal(calls.length, 2);
+    });
+
+    test("Resend stays within the retry limit; without a key emails stay queued with no attempt used", async () => {
+      const calls = useFakeResend(() => resendFail("internal_server_error", 500));
+      const { row } = await processingOrderRow();
+      for (let i = 0; i < notif.MAX_ATTEMPTS + 2; i += 1) {
+        await makeDue(row.id);
+        await drain();
+      }
+      const current = await reload(row.id);
+      assert.equal(current.status, "FAILED");
+      assert.equal(current.attempts, notif.MAX_ATTEMPTS);
+      assert.equal(calls.length, notif.MAX_ATTEMPTS);
+
+      const queued = await processingOrderRow();
+      env.resendApiKey = "";
+      assert.deepEqual(await notif.processDue({ orderIds: mine }), { processed: 0, accepted: 0, failed: 0, skipped: 0, expired: 0 });
+      const waiting = await reload(queued.row.id);
+      assert.equal(waiting.status, "PENDING");
+      assert.equal(waiting.attempts, 0);
+      assert.equal(calls.length, notif.MAX_ATTEMPTS);
+    });
+
+    test("concurrent workers send one Resend request per notification; admin alerts go to the admin address", async () => {
+      const calls = useFakeResend((n) => resendOk(`re_msg_c${n}`));
+      const order = await makeOrder({ shipping: "PENDING", payment: "PENDING" });
+      const payload = { sourceKey: `payment-confirmed:${order.paymentId}` };
+      await pool.query("UPDATE orders SET shipping_status='CONFIRMED', payment_status='PAID' WHERE id=$1", [order.id]);
+      await history(order, "CONFIRMED", "SYSTEM", payload);
+      await Promise.all([1, 2, 3, 4].map(() => notif.processDue({ limit: 100, orderIds: mine })));
+      const mine3 = calls.filter((c) => c.payload.html.includes(order.order_number));
+      assert.equal(mine3.length, 3);
+      assert.equal(new Set(mine3.map((c) => c.options.idempotencyKey)).size, 3);
+      assert.deepEqual(mine3.map((c) => c.payload.to[0]).sort(), [email, email, "ops@example.test"].sort());
+    });
+  });
+
+  // ---- Expiry of stale time-sensitive emails ----
+  test.describe("Stale notification expiry", () => {
+    const saved = {};
+    test.beforeEach(() => {
+      Object.assign(saved, { key: env.resendApiKey, from: env.resendFromEmail, query: pool.query });
+      env.resendApiKey = "re_db_test_key_not_real_123";
+      env.resendFromEmail = "orders@shop.example.test";
+    });
+    test.afterEach(() => {
+      pool.query = saved.query;
+      env.resendApiKey = saved.key;
+      env.resendFromEmail = saved.from;
+      transport.resetClientForTests();
+    });
+
+    const queueRow = async (order, template, ageHours = 0) => {
+      const key = `expiry-test:${randomBytes(6).toString("hex")}`;
+      assert.equal(await notif.enqueue(pool, { key, template, orderId: order.id, recipientType: template.startsWith("ADMIN_") ? "ADMIN" : "CUSTOMER" }), true);
+      const row = await one("SELECT * FROM email_notifications WHERE idempotency_key=$1", [key]);
+      if (ageHours) await pool.query("UPDATE email_notifications SET created_at = NOW() - ($2 || ' hours')::interval WHERE id=$1", [row.id, String(ageHours)]);
+      return { ...row, key };
+    };
+    const state = (id) => one("SELECT * FROM email_notifications WHERE id=$1", [id]);
+    const okFake = () => useFakeResend((n) => resendOk(`re_msg_x${n}`));
+
+    test("only the time-sensitive shipping notices have an expiry rule", () => {
+      assert.deepEqual(Object.keys(notif.EXPIRY_RULES).sort(), [
+        "DELIVERY_FAILED", "ORDER_OUT_FOR_DELIVERY", "REPLACEMENT_DELIVERY_FAILED", "REPLACEMENT_OUT_FOR_DELIVERY",
+      ]);
+      assert.equal(Object.isFrozen(notif.EXPIRY_RULES), true);
+    });
+
+    test("stale Out for Delivery and Delivery Attempt Failed are expired, not sent; fresh ones are sent", async () => {
+      const calls = okFake();
+      const order = await makeOrder();
+      const stale = [
+        await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 12.5),
+        await queueRow(order, "REPLACEMENT_OUT_FOR_DELIVERY", 13),
+        await queueRow(order, "DELIVERY_FAILED", 25),
+        await queueRow(order, "REPLACEMENT_DELIVERY_FAILED", 48),
+      ];
+      const fresh = [
+        await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 11.5),
+        await queueRow(order, "DELIVERY_FAILED", 23),
+      ];
+      await drain();
+      for (const row of stale) {
+        const done = await state(row.id);
+        assert.equal(done.status, "EXPIRED", row.template_key);
+        assert.equal(done.skip_reason, "EXPIRED_TIME_SENSITIVE");
+        assert.match(done.last_error, /^Not sent: this (out-for-delivery|delivery-attempt-failed) notice expired after (12|24) hours in the queue\.$/);
+        assert.equal(done.attempts, 0);
+        assert.equal(done.provider_message_id, null);
+        assert.equal(done.sent_at, null);
+      }
+      for (const row of fresh) assert.equal((await state(row.id)).status, "ACCEPTED", row.template_key);
+      assert.equal(calls.length, 2);
+      // history is kept, and replaying the same business event cannot resurrect it
+      assert.equal(await notif.enqueue(pool, { key: stale[0].key, template: "ORDER_OUT_FOR_DELIVERY", orderId: order.id }), false);
+      assert.equal((await one("SELECT COUNT(*)::int n FROM email_notifications WHERE idempotency_key=$1", [stale[0].key])).n, 1);
+      await drain();
+      assert.equal((await state(stale[0].id)).status, "EXPIRED");
+      assert.equal(calls.length, 2);
+    });
+
+    test("every other notification (order, payment, refund, return, exchange, admin) is sent however old", async () => {
+      const calls = okFake();
+      const order = await makeOrder();
+      const others = Object.keys(templates.TEMPLATES).filter((key) => !(key in notif.EXPIRY_RULES));
+      assert.ok(others.length >= 28);
+      const rowsQueued = [];
+      for (const key of others) rowsQueued.push(await queueRow(order, key, 24 * 400));
+      await drain();
+      for (const row of rowsQueued) assert.equal((await state(row.id)).status, "ACCEPTED", row.template_key);
+      assert.equal(calls.length, others.length);
+    });
+
+    test("a notification that fails while fresh is expired on retry once its window has passed", async () => {
+      const calls = useFakeResend(() => resendFail("internal_server_error", 500));
+      const order = await makeOrder();
+      const row = await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 11);
+      await drain();
+      let current = await state(row.id);
+      assert.equal(current.status, "FAILED");
+      assert.equal(current.attempts, 1);
+      assert.equal(calls.length, 1);
+      // time passes; the retry becomes due after the 12-hour window has closed
+      await pool.query("UPDATE email_notifications SET created_at = NOW() - INTERVAL '13 hours', next_attempt_at = NOW() WHERE id=$1", [row.id]);
+      await drain();
+      current = await state(row.id);
+      assert.equal(current.status, "EXPIRED");
+      assert.equal(current.attempts, 1, "no further attempt was made");
+      assert.equal(calls.length, 1);
+      assert.match(current.last_error, /expired after 12 hours.*Last provider error: .*internal_server_error|expired after 12 hours.*EPROVIDER/);
+    });
+
+    test("recovery after a provider outage sends the lasting emails and expires the stale shipping notices", async () => {
+      let healthy = false;
+      const calls = useFakeResend((n) => (healthy ? resendOk(`re_msg_r${n}`) : resendFail("invalid_api_key", 401)));
+      const order = await makeOrder();
+      const ofd = await queueRow(order, "ORDER_OUT_FOR_DELIVERY");
+      const failed = await queueRow(order, "DELIVERY_FAILED");
+      const lasting = await queueRow(order, "ORDER_PROCESSING");
+      await drain(); // outage: all blocked, none sent, no attempts used
+      for (const row of [ofd, failed, lasting]) {
+        const blocked = await state(row.id);
+        assert.equal(blocked.status, "FAILED");
+        assert.equal(blocked.attempts, 0);
+      }
+      // the outage lasts: both shipping notices go stale, then Resend recovers
+      await pool.query("UPDATE email_notifications SET created_at = NOW() - INTERVAL '30 hours', next_attempt_at = NOW() WHERE id = ANY($1::uuid[])", [[ofd.id, failed.id, lasting.id]]);
+      healthy = true;
+      const before = calls.length;
+      await drain();
+      assert.equal((await state(ofd.id)).status, "EXPIRED");
+      assert.equal((await state(failed.id)).status, "EXPIRED");
+      assert.equal((await state(lasting.id)).status, "ACCEPTED");
+      assert.equal(calls.length - before, 1, "only the lasting email was sent after recovery");
+      assert.match((await state(ofd.id)).last_error, /Last provider error: .*EAUTH/);
+    });
+
+    test("while Resend is not configured stale rows are still expired and never sent after it is configured", async () => {
+      const calls = okFake();
+      const order = await makeOrder();
+      const stale = await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 20);
+      const lasting = await queueRow(order, "ORDER_SHIPPED", 20);
+      env.resendApiKey = "";
+      const result = await notif.processDue({ orderIds: mine });
+      assert.equal(result.processed, 0);
+      assert.equal(result.expired, 1);
+      assert.equal((await state(stale.id)).status, "EXPIRED");
+      assert.equal((await state(lasting.id)).status, "PENDING");
+      assert.equal((await state(lasting.id)).attempts, 0);
+      env.resendApiKey = "re_db_test_key_not_real_123";
+      await drain();
+      assert.equal((await state(lasting.id)).status, "ACCEPTED");
+      assert.equal((await state(stale.id)).status, "EXPIRED");
+      assert.equal(calls.length, 1);
+    });
+
+    test("concurrent workers never send an expired notification and send each fresh one exactly once", async () => {
+      const calls = okFake();
+      const order = await makeOrder();
+      const stale = [];
+      const fresh = [];
+      for (let i = 0; i < 6; i += 1) {
+        stale.push(await queueRow(order, i % 2 ? "DELIVERY_FAILED" : "ORDER_OUT_FOR_DELIVERY", 40));
+        fresh.push(await queueRow(order, i % 2 ? "DELIVERY_FAILED" : "ORDER_OUT_FOR_DELIVERY", 1));
+      }
+      await Promise.all(Array.from({ length: 8 }, () => notif.processDue({ limit: 100, orderIds: mine })));
+      for (const row of stale) assert.equal((await state(row.id)).status, "EXPIRED");
+      for (const row of fresh) assert.equal((await state(row.id)).status, "ACCEPTED");
+      assert.equal(calls.length, 6);
+      assert.equal(new Set(calls.map((c) => c.options.idempotencyKey)).size, 6);
+      const sentKeys = new Set(calls.map((c) => c.options.idempotencyKey));
+      for (const row of stale) assert.equal(sentKeys.has(`sgs-notification-${row.id}`), false);
+    });
+
+    test("a row claimed just before its deadline is re-checked and expired immediately before sending", async () => {
+      const calls = okFake();
+      const order = await makeOrder();
+      const row = await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 11.99);
+      // Control: untouched, this row is still inside its window and would be sent.
+      const control = await queueRow(order, "ORDER_OUT_FOR_DELIVERY", 11.99);
+      let armed = true;
+      const original = pool.query.bind(pool);
+      pool.query = async (sql, params) => {
+        // After the worker has claimed the row (it is no longer PENDING) and while it
+        // loads the email content, the deadline passes.
+        if (armed && /FROM order_items/.test(String(sql))) {
+          armed = false;
+          await original("UPDATE email_notifications SET created_at = NOW() - INTERVAL '13 hours' WHERE id=$1", [row.id]);
+        }
+        return original(sql, params);
+      };
+      await notif.processDue({ limit: 1, orderIds: [order.id] }); // claims the oldest only
+      pool.query = original;
+      const raced = await state(row.id);
+      const other = await state(control.id);
+      const expiredOne = [raced, other].find((r) => r.status === "EXPIRED");
+      assert.ok(expiredOne, "the row that went stale after being claimed is expired, not sent");
+      assert.equal(expiredOne.attempts, 1, "it had been claimed once");
+      assert.equal(calls.length, 0);
+      await drain();
+      assert.equal(calls.length, 1, "only the row that stayed fresh is sent");
+      assert.equal(calls.some((c) => c.options.idempotencyKey === `sgs-notification-${expiredOne.id}`), false);
+    });
   });
 
   test("attempts stop after the maximum", async () => {
@@ -375,20 +733,6 @@ function register() {
     assert.equal((await one("SELECT shipping_status FROM orders WHERE id=$1", [order.id])).shipping_status, "PROCESSING");
     assert.equal((await one("SELECT COUNT(*)::int n FROM order_status_history WHERE order_id=$1", [order.id])).n, 1);
     assert.deepEqual(await keys(order), []);
-  });
-
-  test("test sends: validated address, logged as TEST, provider acceptance is not delivery", async () => {
-    await assert.rejects(notif.sendTest("ORDER_SHIPPED", "not-an-email", admin.id), { statusCode: 400 });
-    const result = await notif.sendTest("ORDER_SHIPPED", "qa@example.test", admin.id);
-    assert.equal(result.status, "ACCEPTED");
-    assert.match(result.note, /not confirmed/i);
-    const sentTest = transport.captured.find((m) => m.to === "qa@example.test");
-    assert.ok(sentTest.subject.startsWith("[TEST]"));
-    const list = await notif.listNotifications({ status: "ACCEPTED", search: "qa@example.test" });
-    assert.equal(list.notifications[0].recipient_type, "TEST");
-    assert.equal(JSON.stringify(list).includes("DELIVERED"), false);
-    transport.setTransportForTests(async () => { throw Object.assign(new Error("smtp down"), { code: "ECONNECTION" }); });
-    await assert.rejects(notif.sendTest("ORDER_SHIPPED", "qa@example.test", admin.id), { statusCode: 502 });
   });
 
   async function newRequest(type = "RETURN") {
@@ -435,6 +779,7 @@ function register() {
     await svc.arrangeShipment(req.id, admin, { carrier: "RAPIDO", instructions: "x" });
     await svc.confirmReceipt(req.id, admin);
     await svc.inspect(req.id, admin, { outcome: "APPROVED", notes: "ok" });
+    await svc.recordTransportCharge(req.id, admin, 0, "test: courier charge waived for this fixture");
     let n = 0;
     const refunds = [];
     const gw = {
@@ -501,11 +846,11 @@ function register() {
     assert.equal(/payment|paid|₹/i.test(shippedMail.text.replace(/no (new )?payment[^.]*\./i, "")), false);
   });
 
-  test("notification list filters and counts", async () => {
-    const all = await notif.listNotifications({ page: 1, limit: 5 });
-    assert.ok(all.notifications.length > 0 && all.counts.ACCEPTED > 0);
-    const failed = await notif.listNotifications({ status: "FAILED" });
-    assert.ok(failed.notifications.every((n) => n.status === "FAILED"));
-    assert.equal(JSON.stringify(all).includes("SMTP_PASSWORD"), false);
+  test("the service exposes no template-editing, preview, test-send or admin listing API", () => {
+    for (const name of ["listTemplates", "updateTemplate", "preview", "sendTest", "listNotifications", "retry"]) {
+      assert.equal(name in notif, false, name);
+    }
+    for (const name of ["validateCopy", "ALLOWED_PLACEHOLDERS"]) assert.equal(name in templates, false, name);
+    assert.equal(typeof notif.processDue, "function");
   });
 }

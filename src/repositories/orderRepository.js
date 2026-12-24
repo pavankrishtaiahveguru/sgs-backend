@@ -1,3 +1,4 @@
+const { randomUUID } = require("node:crypto");
 const pool = require("../config/database");
 const AppError = require("../utils/appError");
 const { resolveOrderCarrier } = require("../utils/orderCarrier");
@@ -1711,6 +1712,12 @@ async function markRapidoLocalStatus(orderId, adminId, status, reason) {
     if (targetIndex <= currentIndex) {
       throw new AppError("Delivery status can only move forward.", 409);
     }
+    if (targetIndex !== currentIndex + 1) {
+      throw new AppError(
+        `Delivery status must follow the sequence Processing, Shipped, Out for Delivery, Delivered. The next step is ${RAPIDO_STATUS_SEQUENCE[currentIndex + 1].replaceAll("_", " ").toLowerCase()}.`,
+        409,
+      );
+    }
     const { rows } = await client.query(
       `UPDATE orders SET shipping_status = $2, updated_at = NOW()
        WHERE id = $1
@@ -1739,7 +1746,7 @@ async function markRapidoLocalStatus(orderId, adminId, status, reason) {
 
 // A failed local delivery attempt is an exception, not a milestone: the order
 // stays Out for Delivery and an ADMIN history entry is recorded for it.
-async function recordRapidoDeliveryFailed(orderId, adminId, reason) {
+async function recordRapidoDeliveryFailed(orderId, adminId, reason, attemptKey = null) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1763,31 +1770,47 @@ async function recordRapidoDeliveryFailed(orderId, adminId, reason) {
         409,
       );
     }
-    const { rows: latest } = await client.query(
-      `SELECT metadata->>'event_type' AS event_type
-       FROM order_status_history
-       WHERE order_id = $1
-       ORDER BY event_timestamp DESC, created_at DESC
-       LIMIT 1`,
+    // Every genuine attempt gets its own audit row and email. A retry is
+    // recognised by the caller's attempt key (stable across retries of one
+    // submission) or, without a key, by an identical reason recorded in the last
+    // minute. The key becomes part of the history source key and so of the
+    // notification idempotency key.
+    let sourceKey;
+    if (attemptKey) {
+      sourceKey = `admin-rapido-delivery-failed:${orderId}:${attemptKey}`;
+    } else {
+      const { rows: recent } = await client.query(
+        `SELECT 1 FROM order_status_history
+         WHERE order_id = $1 AND metadata->>'event_type' = 'DELIVERY_FAILED'
+           AND reason = $2 AND created_at > NOW() - INTERVAL '60 seconds'
+         LIMIT 1`,
+        [orderId, reason],
+      );
+      if (recent.length) {
+        await client.query("COMMIT");
+        return order;
+      }
+      sourceKey = `admin-rapido-delivery-failed:${orderId}:${randomUUID()}`;
+    }
+    const { rows: counted } = await client.query(
+      `SELECT COUNT(*)::INTEGER AS attempts FROM order_status_history
+       WHERE order_id = $1 AND metadata->>'event_type' = 'DELIVERY_FAILED'`,
       [orderId],
     );
-    if (latest[0]?.event_type !== "DELIVERY_FAILED") {
-      const { rows: counted } = await client.query(
-        `SELECT COUNT(*)::INTEGER AS attempts FROM order_status_history
-         WHERE order_id = $1 AND metadata->>'event_type' = 'DELIVERY_FAILED'`,
-        [orderId],
-      );
-      await insertOrderStatusHistory({
-        orderId,
-        status: "OUT_FOR_DELIVERY",
-        source: "ADMIN",
-        description: "Delivery attempt failed.",
-        actorId: adminId,
-        reason,
-        sourceKey: `admin-rapido-delivery-failed:${orderId}:${counted[0].attempts + 1}`,
-        metadata: { delivery_method: "LOCAL_MANUAL", event_type: "DELIVERY_FAILED" },
-      }, client);
-    }
+    await insertOrderStatusHistory({
+      orderId,
+      status: "OUT_FOR_DELIVERY",
+      source: "ADMIN",
+      description: "Delivery attempt failed.",
+      actorId: adminId,
+      reason,
+      sourceKey,
+      metadata: {
+        delivery_method: "LOCAL_MANUAL",
+        event_type: "DELIVERY_FAILED",
+        attempt_number: counted[0].attempts + 1,
+      },
+    }, client);
     await client.query("COMMIT");
     return order;
   } catch (error) {

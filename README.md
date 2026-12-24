@@ -15,16 +15,16 @@ Node.js/Express REST API and PostgreSQL data layer for the Shringar General Stor
 - Helmet
 - CORS
 - Morgan
-- Nodemailer/SMTP
+- Resend (email delivery)
 - Multer and persistent filesystem image storage
 - Razorpay checkout, verification, webhook reconciliation, and payment-attempt tracking
 - Order status history and Delhivery shipment/tracking integration
 
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 22.12 or newer (required by the Resend SDK)
 - PostgreSQL
-- SMTP credentials for customer OTP email delivery
+- A Resend API key and a verified sending domain for email delivery
 - A writable persistent filesystem directory for uploaded images
 
 ## Setup
@@ -481,9 +481,55 @@ The storefront resolves those relative media references against the origin from
 `NEXT_PUBLIC_API_URL`. Keep this API URL environment-based in each deployment.
 There is no database migration required for filesystem storage.
 
-## SMTP
+## Email (Resend)
 
-Nodemailer is used for customer OTP emails. SMTP configuration is optional; if it is not configured, OTP delivery returns a server configuration error.
+Every email the backend sends (customer OTP, order, payment, shipping, return,
+exchange and refund notifications, and admin alerts) goes through one Resend
+service, `src/services/emailTransport.js`. There is no SMTP fallback.
+
+| Variable | Purpose |
+| --- | --- |
+| `EMAIL_PROVIDER` | Must be `resend`. |
+| `RESEND_API_KEY` | Resend API key (backend only; never put it in a frontend `NEXT_PUBLIC_*` variable). |
+| `RESEND_FROM_EMAIL` | Sender address on a domain verified in Resend, e.g. `orders@your-domain.com`. |
+| `RESEND_FROM_NAME` | Sender display name (default `Shringar General Store`). |
+| `RESEND_REPLY_TO` | Optional reply-to address. |
+| `ADMIN_NOTIFICATION_EMAIL` | Optional admin alert recipient (falls back to `ADMIN_EMAIL`). |
+| `NOTIFICATION_CRON_SECRET` | Secret for `/api/internal/notifications/process` (serverless). |
+
+Without `RESEND_API_KEY` and `RESEND_FROM_EMAIL`, transactional emails stay
+queued, OTP requests return a server configuration error, and a **production**
+start fails with a clear message. A Resend "accepted" response means Resend took
+the message, not that it was delivered; the Resend email id is stored as the
+notification's provider message id.
+
+**Before the first real email**
+
+1. Create a Resend account and an API key (Resend dashboard, API Keys; "Sending access" is enough).
+2. Add your sending domain (Resend dashboard, Domains) and publish the DNS records Resend shows (SPF, DKIM, optional DMARC). Wait until it shows Verified.
+3. Set `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (an address on that domain), optionally `RESEND_REPLY_TO` and `ADMIN_NOTIFICATION_EMAIL` in the host's environment (Vercel: Project, Settings, Environment Variables, Production; mark the key sensitive).
+4. Apply migration `048_email_notifications.sql` if it is not applied.
+5. On Vercel, set `NOTIFICATION_CRON_SECRET` and schedule a Vercel Cron job (or any scheduler) that calls `GET` or `POST /api/internal/notifications/process` with header `Authorization: Bearer <secret>`. On a long-running Node host the built-in worker processes the queue.
+6. Redeploy, trigger one test order or OTP with an address you own, and confirm the notification row reaches `ACCEPTED` with a provider message id.
+
+**Stale notices expire instead of arriving late.** Only these time-sensitive
+shipping emails expire, measured from when they were queued: Out for Delivery
+(12 hours, including replacement orders) and Delivery Attempt Failed (24 hours,
+including replacement orders). Order, payment, refund, return, exchange and
+other delivery emails never expire. Expiry is checked against the database clock
+when the queue claims a row and again immediately before sending, even if Resend
+was down for days. An expired row stays in `email_notifications` with status
+`EXPIRED` and an explanatory `last_error`, and its idempotency key still blocks
+a replay of the same event. This needs migration
+`049_email_notification_expired_status.sql` applied **before** deploying.
+
+No Resend webhook is required. Webhooks would only add delivery, bounce and
+complaint tracking; none is implemented, so the app never claims delivery.
+
+Failures: provider or network errors retry with backoff (max 5 attempts) using a
+Resend idempotency key so a timeout cannot cause a duplicate email; invalid API
+key, unverified sender, rate limit and quota errors keep the notification queued
+without using up attempts; rejected messages stop immediately.
 
 ## Security
 
@@ -513,11 +559,11 @@ JWT_SECRET=
 JWT_EXPIRES_IN=7d
 COOKIE_SECURE=false
 
-SMTP_HOST=
-SMTP_PORT=
-SMTP_USER=
-SMTP_PASSWORD=
-SMTP_FROM=
+EMAIL_PROVIDER=resend
+RESEND_API_KEY=
+RESEND_FROM_EMAIL=
+RESEND_FROM_NAME=Shringar General Store
+RESEND_REPLY_TO=
 
 RAZORPAY_KEY_ID=
 RAZORPAY_KEY_SECRET=
@@ -544,6 +590,12 @@ The following are not complete backend implementations:
 - DTDC authenticated API integration and shipment lifecycle
 - Pincode/delivery availability APIs
 - Invoice generation/download
+## Hostinger VPS Deployment
+
+The production API runs from `src/server.js` under PM2 behind Nginx, with uploads on a
+persistent directory. See `deploy/DEPLOYMENT.md`, `deploy/ecosystem.config.cjs` and
+`deploy/nginx-sgs-api.conf.example`.
+
 ## Vercel Deployment
 
 Deploy this directory as the backend project. The repository provides `api/index.js`

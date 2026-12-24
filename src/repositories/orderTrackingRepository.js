@@ -150,6 +150,13 @@ async function reserveShipmentCreation(orderId, requestFingerprint) {
     const order = orderRows[0];
     if (!order) throw new AppError("Order not found.", 404);
     assertOrderCarrier(order, "DELHIVERY");
+    if (
+      order.shipping_service &&
+      order.shipping_service !== "STANDARD" &&
+      order.shipping_service !== "DELHIVERY_SURFACE"
+    ) {
+      throw new AppError("This order was not placed with Delhivery Surface.", 409);
+    }
     if (order.payment_status !== "PAID") {
       throw new AppError("A Delhivery shipment can only be created for a paid order.", 409);
     }

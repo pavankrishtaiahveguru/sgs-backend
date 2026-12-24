@@ -481,3 +481,36 @@ test("sends product fields and variant rows to one repository update", async (t)
   assert.equal(updatedVariants[0].id, variantId);
   assert.equal(updatedVariants[0].sku, "DEMO-SAMPLE-001");
 });
+
+function mockCategory(t) {
+  const original = productRepository.getCategory;
+  productRepository.getCategory = async () => ({ id: "c1" });
+  t.after(() => {
+    productRepository.getCategory = original;
+  });
+}
+
+test("createProduct rejects partial dimensions before touching the database", async (t) => {
+  mockCategory(t);
+  const base = { price: 100, weight: 20, weight_unit: "g", variants: [] };
+  for (const partial of [
+    { package_length_cm: 10 },
+    { package_length_cm: 10, package_width_cm: 5 },
+    { package_height_cm: 2 },
+  ]) {
+    await assert.rejects(
+      () => productService.createProduct({ ...base, ...partial }),
+      (error) =>
+        error.statusCode === 400 &&
+        error.errors.some((issue) => /together/.test(issue.message)),
+    );
+  }
+});
+
+test("createProduct rejects a missing product weight", async (t) => {
+  mockCategory(t);
+  await assert.rejects(
+    () => productService.createProduct({ price: 100, variants: [] }),
+    (error) => error.statusCode === 400,
+  );
+});

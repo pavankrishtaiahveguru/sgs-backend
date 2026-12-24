@@ -265,7 +265,17 @@ test("Rapido Local manual progress is recorded as an admin status without carrie
     return { rows: [] };
   });
   await withPatched(pool, { connect: async () => client }, async () => {
+    // Skipping a step is rejected (409) and changes nothing.
+    await assert.rejects(
+      orderRepository.markRapidoLocalStatus("order-1", "admin-1", "OUT_FOR_DELIVERY", "skipping ahead"),
+      (error) => error.statusCode === 409,
+    );
+    await assert.rejects(
+      orderRepository.markRapidoLocalStatus("order-1", "admin-1", "DELIVERED", "skipping ahead"),
+      (error) => error.statusCode === 409,
+    );
     await orderRepository.markRapidoLocalStatus("order-1", "admin-1", "SHIPPED", "handed to rider");
+    await orderRepository.markRapidoLocalStatus("order-1", "admin-1", "OUT_FOR_DELIVERY", "rider on the way");
     await orderRepository.markRapidoLocalStatus("order-1", "admin-1", "DELIVERED", "customer received");
     // Repeating the current status is idempotent.
     await orderRepository.markRapidoLocalStatus("order-1", "admin-1", "DELIVERED", "customer received");
@@ -275,9 +285,10 @@ test("Rapido Local manual progress is recorded as an admin status without carrie
       (error) => error.statusCode === 409,
     );
   });
-  assert.deepEqual(updates.map((values) => values[1]), ["SHIPPED", "DELIVERED"]);
+  assert.deepEqual(updates.map((values) => values[1]), ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"]);
   assert.deepEqual(history.map((values) => [values[1], values[2]]), [
     ["SHIPPED", "ADMIN"],
+    ["OUT_FOR_DELIVERY", "ADMIN"],
     ["DELIVERED", "ADMIN"],
   ]);
   assert.equal(
@@ -316,7 +327,7 @@ test("admin status endpoint routes manual delivery statuses and rejects unsuppor
       json(payload) { outcome = { payload }; return this; },
     };
     await orderController.updateStatus(
-      { params: { id: "order-1" }, body, admin: { id: "admin-1" } },
+      { params: { id: "11111111-1111-4111-8111-111111111111" }, body, admin: { id: "admin-1" } },
       response,
       (error) => { outcome = { error }; },
     );
@@ -326,9 +337,9 @@ test("admin status endpoint routes manual delivery statuses and rejects unsuppor
   await withPatched(
     orderRepository,
     {
-      markOrderProcessing: async (...args) => { calls.push(["processing", ...args]); return { id: "order-1" }; },
-      markRapidoLocalStatus: async (...args) => { calls.push(["rapido", ...args]); return { id: "order-1" }; },
-      getAllOrders: async () => [{ id: "order-1" }],
+      markOrderProcessing: async (...args) => { calls.push(["processing", ...args]); return { id: "11111111-1111-4111-8111-111111111111" }; },
+      markRapidoLocalStatus: async (...args) => { calls.push(["rapido", ...args]); return { id: "11111111-1111-4111-8111-111111111111" }; },
+      getAllOrders: async () => [{ id: "11111111-1111-4111-8111-111111111111" }],
     },
     () => withPatched(orderTrackingRepository, { getTrackingDetails: async () => ({ timeline: [] }) }, async () => {
       assert.ok((await run({ shipping_status: "processing", reason: "start packing" })).payload);

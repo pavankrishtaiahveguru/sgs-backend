@@ -35,12 +35,16 @@ const env = {
   jwtSecret: process.env.JWT_SECRET,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN,
   cookieSecure: process.env.COOKIE_SECURE === "true",
-  smtpHost: process.env.SMTP_HOST,
-  smtpPort: Number(process.env.SMTP_PORT || 0),
-  smtpUser: process.env.SMTP_USER,
-  smtpPassword: process.env.SMTP_PASSWORD,
-  smtpFrom: process.env.SMTP_FROM,
-  // Transactional email reuses the SMTP_* settings above (same transporter as OTP).
+  // Number of reverse proxies in front of the API (0 = none). Needed so rate
+  // limits key on the real client IP instead of the proxy's address.
+  trustProxyHops: Math.max(0, Number.parseInt(process.env.TRUST_PROXY_HOPS || "0", 10) || 0),
+  // Email is delivered only through Resend (OTP and transactional alike). There
+  // is no SMTP fallback.
+  emailProvider: String(process.env.EMAIL_PROVIDER || "resend").trim().toLowerCase(),
+  resendApiKey: (process.env.RESEND_API_KEY || "").trim(),
+  resendFromEmail: (process.env.RESEND_FROM_EMAIL || "").trim(),
+  resendFromName: (process.env.RESEND_FROM_NAME || "Shringar General Store").trim(),
+  resendReplyTo: (process.env.RESEND_REPLY_TO || "").trim(),
   // Optional: ADMIN_NOTIFICATION_EMAIL (falls back to ADMIN_EMAIL).
   adminNotificationEmail: process.env.ADMIN_NOTIFICATION_EMAIL,
   storeSupportEmail: process.env.STORE_SUPPORT_EMAIL || "info@shringargeneralstore.com",
@@ -234,6 +238,34 @@ function getDelhiveryStatus() {
   return { status, missing, reason };
 }
 
+const EMAIL_ADDRESS_PATTERN = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+
+// Resend is the only supported email provider. Returns { configured, problems };
+// `problems` are clear, secret-free messages. Missing credentials are reported
+// here and enforced by validateEnvironment (fatal in production).
+function checkEmailConfiguration(config = env) {
+  const problems = [];
+  if (config.emailProvider !== "resend") {
+    problems.push('EMAIL_PROVIDER must be "resend". SMTP is no longer supported.');
+  }
+  if (!config.resendApiKey) problems.push("RESEND_API_KEY is required when EMAIL_PROVIDER is resend.");
+  if (!config.resendFromEmail) {
+    problems.push("RESEND_FROM_EMAIL is required when EMAIL_PROVIDER is resend.");
+  }
+  const invalid = [];
+  if (config.resendFromEmail && !EMAIL_ADDRESS_PATTERN.test(config.resendFromEmail)) {
+    invalid.push("RESEND_FROM_EMAIL must be a plain email address such as orders@your-domain.com.");
+  }
+  if (config.resendReplyTo && !EMAIL_ADDRESS_PATTERN.test(config.resendReplyTo)) {
+    invalid.push("RESEND_REPLY_TO must be a plain email address.");
+  }
+  return {
+    configured: problems.length === 0 && invalid.length === 0,
+    missing: problems,
+    invalid,
+  };
+}
+
 function validateEnvironment({ requireDatabase = true } = {}) {
   if (!env.nodeEnv) {
     throw new Error("NODE_ENV is required. Add it to the backend .env file.");
@@ -353,12 +385,24 @@ function validateEnvironment({ requireDatabase = true } = {}) {
     }
   }
 
+  // A wrong provider or a malformed address is a configuration mistake in every
+  // environment. Missing credentials stop a production start (Resend must be
+  // configured before going live); in development they only leave email unsent.
+  const email = checkEmailConfiguration();
+  if (email.invalid.length) throw new Error(email.invalid[0]);
+  if (env.emailProvider !== "resend") throw new Error(email.missing[0]);
+  if (!email.configured) {
+    if (env.nodeEnv === "production") throw new Error(email.missing.join(" "));
+    console.warn(`Email delivery is not configured: ${email.missing.join(" ")}`);
+  }
+
   return env;
 }
 
 module.exports = {
   env,
   validateEnvironment,
+  checkEmailConfiguration,
   validateDelhiveryEnvironment,
   getDelhiveryStatus,
 };

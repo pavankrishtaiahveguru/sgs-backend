@@ -293,14 +293,83 @@ async function reconcileUnmatchedEvents(awb, context = {}) {
   }
 }
 
+const DELHIVERY_SURFACE_SERVICE = "DELHIVERY_SURFACE";
+const MAX_LABEL_BYTES = 5 * 1024 * 1024;
+const LABEL_TIMEOUT_MS = 15_000;
+
+// Orders created before the carrier columns existed have no stored service and
+// only ever used Delhivery Surface. Any other stored service is refused.
+function assertSurfaceService(order) {
+  if (
+    order.shipping_service &&
+    order.shipping_service !== "STANDARD" &&
+    order.shipping_service !== DELHIVERY_SURFACE_SERVICE
+  ) {
+    throw new AppError(
+      "This order was not placed with Delhivery Surface; a Delhivery Surface shipment cannot be created for it.",
+      409,
+    );
+  }
+}
+
+function rateFailureReason(error) {
+  if ([401, 403].includes(error?.providerStatus)) {
+    return "Delhivery rejected the rate request for this store's account.";
+  }
+  if (error?.statusCode === 504) return "The Delhivery rate request timed out.";
+  if (error?.providerStatus >= 500) return "Delhivery's rate service is temporarily unavailable.";
+  return "The Delhivery shipping charge could not be retrieved.";
+}
+
+// Surface (md=S) shipping charge for the order's stored package weight. This is
+// Delhivery's approximate charge; it never blocks on a guess.
+async function fetchShippingRate(client, { order, pincode, requestContext }) {
+  const origin = String(env.delhiveryOriginPincode || "").trim();
+  if (!/^\d{6}$/.test(origin)) {
+    return { available: false, amount: null, reason: "The Delhivery origin pincode is not configured." };
+  }
+  let weightGrams;
+  try {
+    weightGrams = getPackageWeightGrams(order);
+  } catch (error) {
+    return { available: false, amount: null, reason: error.message };
+  }
+  // Lazy: delhiveryQuoteService imports this module.
+  const { parseShippingCharge } = require("./delhiveryQuoteService");
+  try {
+    const paise = parseShippingCharge(
+      await client.getShippingCharges(
+        {
+          mode: "S",
+          weightGrams: Math.ceil(weightGrams),
+          originPincode: origin,
+          destinationPincode: pincode,
+          status: "Delivered",
+        },
+        requestContext,
+      ),
+    );
+    if (paise === null) {
+      return { available: false, amount: null, reason: "Delhivery returned an invalid shipping rate." };
+    }
+    return { available: true, amount: (paise / 100).toFixed(2), reason: null };
+  } catch (error) {
+    return { available: false, amount: null, reason: rateFailureReason(error) };
+  }
+}
+
+// `includeRate: false` (used while booking) skips the rate lookup: booking needs
+// serviceability, the rate is only for the admin's pre-booking check.
 async function checkOrderServiceability(
   orderId,
   client = getDefaultDelhiveryClient(),
   context = {},
+  { includeRate = true } = {},
 ) {
   const order = await orderTrackingRepository.getShipmentOrder(orderId);
   if (!order) throw new AppError("Order not found.", 404);
   assertOrderCarrier(order, "DELHIVERY");
+  assertSurfaceService(order);
   if (!env.delhiveryPickupLocation) {
     throw new AppError("The Delhivery pickup location is not configured.", 503);
   }
@@ -312,10 +381,35 @@ async function checkOrderServiceability(
   };
   const response = await client.checkPincode(pincode, requestContext);
   try {
-    return {
-      ...verifyPrepaidServiceability(response, pincode),
+    const serviceability = verifyPrepaidServiceability(response, pincode);
+    const result = {
+      ...serviceability,
       pickup_location_configured: Boolean(env.delhiveryPickupLocation),
       pickup_location: env.delhiveryPickupLocation || null,
+    };
+    if (!includeRate) return result;
+    // Everything the booking needs, reported before the admin clicks Create.
+    let packageWeightGrams = null;
+    let weightProblem = null;
+    try {
+      packageWeightGrams = getPackageWeightGrams(order);
+    } catch (error) {
+      weightProblem = error.message;
+    }
+    const rate = serviceability.serviceable
+      ? await fetchShippingRate(client, { order, pincode, requestContext })
+      : { available: false, amount: null, reason: "Shipping charge is not requested for an unserviceable pincode." };
+    const blockers = [];
+    if (!serviceability.serviceable) blockers.push(serviceability.reason || "Prepaid service is unavailable for this pincode.");
+    if (weightProblem) blockers.push(weightProblem);
+    if (serviceability.serviceable && !rate.available) blockers.push(rate.reason);
+    return {
+      ...result,
+      shipping_mode: "Surface",
+      package_weight_grams: packageWeightGrams,
+      rate: { ...rate, currency: "INR", weight_grams: packageWeightGrams, approximate: true },
+      ready_to_book: blockers.length === 0,
+      blockers,
     };
   } catch (error) {
     await recordOperation({
@@ -338,6 +432,7 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
   const order = await orderTrackingRepository.getShipmentOrder(orderId);
   if (!order) throw new AppError("Order not found.", 404);
   assertOrderCarrier(order, "DELHIVERY");
+  assertSurfaceService(order);
   if (order.payment_status !== "PAID") {
     throw new AppError("A Delhivery shipment can only be created for a paid order.", 409);
   }
@@ -354,6 +449,7 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
     orderId,
     client,
     requestContext,
+    { includeRate: false },
   );
   if (!serviceability.serviceable) {
     throw new AppError(
@@ -415,12 +511,32 @@ async function createOrderShipment(orderId, client = getDefaultDelhiveryClient()
       502,
     );
   }
-  const shipment = await orderTrackingRepository.finishShipmentCreation(attempt.id, {
-    awb,
-    shipmentReference: null,
-    trackingUrl: null,
-    responseMetadata: metadata,
-  });
+  let shipment;
+  try {
+    shipment = await orderTrackingRepository.finishShipmentCreation(attempt.id, {
+      awb,
+      shipmentReference: null,
+      trackingUrl: null,
+      responseMetadata: metadata,
+    });
+  } catch (error) {
+    // Delhivery HAS created this shipment, but SGS could not save it. Keep the
+    // waybill recoverable: log it (a waybill is not a secret), try to park the
+    // attempt as UNKNOWN with the waybill in its note so an admin can reconcile
+    // it, and tell the admin the waybill. Never retry the booking.
+    console.error(JSON.stringify({
+      event: "delhivery_booking_not_saved",
+      orderNumber: order.order_number,
+      waybill: awb,
+      errorCode: error.code || error.name,
+    }));
+    const note = `Delhivery created waybill ${awb} but SGS could not save it. Reconcile with this waybill.`;
+    await orderTrackingRepository.markShipmentOutcomeUnknown(attempt.id, note, metadata).catch(() => {});
+    throw new AppError(
+      `Delhivery created the shipment (waybill ${awb}), but it could not be saved. Do not book again: reconcile this order with that waybill.`,
+      500,
+    );
+  }
   let reconciledEventCount;
   try {
     reconciledEventCount = await reconcileUnmatchedEvents(awb, requestContext);
@@ -546,6 +662,83 @@ async function getOrderShippingLabel(orderId, client = getDefaultDelhiveryClient
     throw new AppError("Delhivery did not return a supported PDF label link.", 502);
   }
   return { label_url: labelUrl };
+}
+
+// Fetches the label PDF Delhivery points to, validates it, and returns the bytes
+// for download. Nothing is generated locally: if Delhivery's link does not
+// deliver a real PDF the admin gets an error and can retry.
+async function getOrderShippingLabelPdf(
+  orderId,
+  client = getDefaultDelhiveryClient(),
+  { fetchImpl = globalThis.fetch } = {},
+) {
+  const { label_url: labelUrl } = await getOrderShippingLabel(orderId, client);
+  const shipment = await orderTrackingRepository.getShipmentByOrderId(orderId, "DELHIVERY");
+  const requestContext = {
+    requestId: randomUUID(),
+    orderId,
+    orderNumber: shipment?.external_order_reference,
+  };
+  const startedAt = Date.now();
+  const fail = async (code, message, status = 502) => {
+    await recordOperation({
+      operationName: "LABEL_PDF_DOWNLOAD",
+      ...requestContext,
+      httpMethod: "GET",
+      endpointPath: "label-download",
+      requestPayload: { awb: shipment?.awb },
+      success: false,
+      errorCode: code,
+      errorMessage: message,
+      durationMs: Date.now() - startedAt,
+    });
+    throw new AppError(message, status);
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LABEL_TIMEOUT_MS);
+  let response;
+  let bytes;
+  try {
+    // The link is a pre-signed HTTPS Amazon S3 URL (validated by extractLabelUrl).
+    // Redirects are refused so it cannot lead anywhere else.
+    response = await fetchImpl(labelUrl, { redirect: "manual", signal: controller.signal });
+    if (response.status !== 200) {
+      return await fail("LABEL_HTTP_STATUS", "Delhivery's label file is not available right now. Please try again.");
+    }
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_LABEL_BYTES) {
+      return await fail("LABEL_TOO_LARGE", "Delhivery's label file is larger than expected.");
+    }
+    bytes = Buffer.from(await response.arrayBuffer());
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    return await fail(
+      error?.name === "AbortError" ? "LABEL_TIMEOUT" : "LABEL_NETWORK_ERROR",
+      "Could not download the label from Delhivery. Please try again.",
+      error?.name === "AbortError" ? 504 : 502,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const contentType = String(response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  // S3 may label a PDF as generic binary; anything that says it is another
+  // document type (HTML/JSON error pages, images) is refused.
+  const plausibleType = ["application/pdf", "application/octet-stream", "binary/octet-stream", ""].includes(contentType);
+  if (!plausibleType) return fail("LABEL_NOT_PDF_TYPE", "Delhivery returned something other than a PDF label.");
+  if (bytes.length < 100 || bytes.length > MAX_LABEL_BYTES || bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
+    return fail("LABEL_INVALID_PDF", "Delhivery's label file is not a valid PDF.");
+  }
+  await recordOperation({
+    operationName: "LABEL_PDF_DOWNLOAD",
+    ...requestContext,
+    httpMethod: "GET",
+    endpointPath: "label-download",
+    requestPayload: { awb: shipment?.awb },
+    responsePayload: { bytes: bytes.length },
+    success: true,
+    durationMs: Date.now() - startedAt,
+  });
+  return { bytes, filename: `delhivery-label-${String(shipment?.awb || "shipment").replace(/[^A-Za-z0-9-]/g, "")}.pdf` };
 }
 
 async function requestPickup(
@@ -725,6 +918,7 @@ module.exports = {
   createOrderShipment,
   resolveUnknownOrderShipment,
   getOrderShippingLabel,
+  getOrderShippingLabelPdf,
   requestPickup,
   listPickupRequests,
   resolvePickupRequest,

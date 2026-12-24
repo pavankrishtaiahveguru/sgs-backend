@@ -1391,6 +1391,8 @@ test("production environment requires live Razorpay credentials and webhook secr
     frontendUrls: env.frontendUrls,
     uploadDir: env.uploadDir,
     uploadDirSetting: process.env.UPLOAD_DIR,
+    resendApiKey: env.resendApiKey,
+    resendFromEmail: env.resendFromEmail,
   };
   try {
     env.uploadDir = path.join(os.tmpdir(), "sgs-production-uploads-test");
@@ -1403,6 +1405,8 @@ test("production environment requires live Razorpay credentials and webhook secr
       paymentReservationTtlMinutes: 20,
       cookieSecure: true,
       frontendUrls: ["https://store.example.test"],
+      resendApiKey: "re_unit_test_key_not_real",
+      resendFromEmail: "orders@store.example.test",
     });
     assert.doesNotThrow(() => validateEnvironment({ requireDatabase: false }));
     process.env.UPLOAD_DIR = "./uploads";

@@ -1,0 +1,56 @@
+# Example Nginx reverse proxy for the SGS API on a Hostinger VPS.
+# Replace every <PLACEHOLDER>. Save as /etc/nginx/sites-available/sgs-api and
+# link it into sites-enabled. Obtain the certificate first (see DEPLOYMENT.md),
+# for example:  sudo certbot --nginx -d <API_DOMAIN>
+#
+# The API listens on 127.0.0.1:<API_PORT> (the PORT in .env). Do not open that
+# port in the firewall: only Nginx should reach it.
+
+upstream sgs_api {
+    server 127.0.0.1:<API_PORT>;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name <API_DOMAIN>;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name <API_DOMAIN>;
+
+    ssl_certificate     /etc/letsencrypt/live/<API_DOMAIN>/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/<API_DOMAIN>/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    # Multipart uploads: MAX_VIDEO_SIZE_MB (default 25) plus form overhead.
+    # Keep this above MAX_VIDEO_SIZE_MB; the API enforces the real limits.
+    client_max_body_size 30m;
+
+    location / {
+        proxy_pass http://sgs_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host              $host;
+        # The API runs with TRUST_PROXY_HOPS=1: it trusts exactly this one hop,
+        # so Nginx must set (not forward) the client address.
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout    60s;
+        proxy_send_timeout    60s;
+        # Razorpay and Delhivery webhooks are signed over the raw body: do not
+        # add body-rewriting modules (gzip request filters, WAF rewriting) here.
+    }
+
+    # Uploaded images and videos are served by Express with long-lived, immutable
+    # caching headers; Nginx only proxies them.
+    # Optional: location = /api/health { access_log off; proxy_pass http://sgs_api; }
+}

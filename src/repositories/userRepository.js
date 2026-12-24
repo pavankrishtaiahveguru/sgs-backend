@@ -9,6 +9,14 @@ async function findByEmail(email, client = pool) {
   return rows[0] || null;
 }
 
+async function findByMobile(mobile, client = pool) {
+  const { rows } = await client.query(
+    `SELECT id FROM users WHERE mobile = $1 LIMIT 1`,
+    [mobile],
+  );
+  return rows[0] || null;
+}
+
 async function create({ name, email, mobile }, client = pool) {
   const { rows } = await client.query(
     `INSERT INTO users (name, email, mobile)
@@ -39,4 +47,4 @@ async function updateLastLogin(id, client = pool) {
   return rows[0] || null;
 }
 
-module.exports = { findByEmail, create, findById, updateLastLogin };
+module.exports = { findByEmail, findByMobile, create, findById, updateLastLogin };

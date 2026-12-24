@@ -392,4 +392,287 @@ function registerTests() {
     await assert.rejects(delhiveryService.refreshOrderTracking(order.id), (e) => e.statusCode === 501);
     assert.equal(typeof delhiveryService.cancelOrderShipment, "undefined");
   });
+
+  // ===================== Admin shipment workflow (mocked Delhivery) =====================
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const shipmentRows = (orderId) => pool.query("SELECT * FROM order_shipments WHERE order_id=$1", [orderId]).then((r) => r.rows);
+  const manifestCalls = () => calls.filter((c) => c.path === "/api/cmu/create.json").length;
+  const rateCalls = () => calls.filter((c) => c.path.includes("/invoice/charges/"));
+  const orderStatusOf = async (id) => (await one("SELECT shipping_status FROM orders WHERE id=$1", [id])).shipping_status;
+
+  test("serviceability: success returns the Surface rate for the stored weight and enables booking", async () => {
+    const { order } = await placedOrder({ quantity: 2, weight: 300 });
+    await markPaid(order.id);
+    calls.length = 0;
+    const result = await delhiveryService.checkOrderServiceability(order.id, bookingClient());
+    assert.equal(result.serviceable, true);
+    assert.equal(result.ready_to_book, true);
+    assert.deepEqual(result.blockers, []);
+    assert.equal(result.shipping_mode, "Surface");
+    assert.equal(result.package_weight_grams, 600);
+    assert.equal(result.pickup_location, "Test Pickup");
+    assert.deepEqual(result.rate, { available: true, amount: "91.50", reason: null, currency: "INR", weight_grams: 600, approximate: true });
+    // exact request mapping: destination from the saved order, origin from configuration, grams, Surface
+    const pin = calls.find((c) => c.path === "/c/api/pin-codes/json/");
+    assert.equal(pin.query.filter_codes, "500001");
+    assert.deepEqual(rateCalls()[0].query, { md: "S", cgm: "600", o_pin: "400001", d_pin: "500001", ss: "Delivered" });
+    assert.equal(manifestCalls(), 0, "checking never books");
+    assert.equal((await shipmentRows(order.id)).length, 0);
+  });
+
+  test("serviceability: an unserviceable destination reports the reason, requests no rate and blocks booking", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    calls.length = 0; // placing the order requested a checkout rate
+    globalThis.fetch = async (url) => {
+      calls.push({ path: new URL(url).pathname });
+      return json({ delivery_codes: [{ postal_code: { pin: 500001, pre_paid: "N", cod: "N", remarks: "Embargo - no service" } }] });
+    };
+    const result = await delhiveryService.checkOrderServiceability(order.id, bookingClient());
+    assert.equal(result.serviceable, false);
+    assert.equal(result.ready_to_book, false);
+    assert.equal(result.reason, "Embargo - no service");
+    assert.ok(result.blockers.includes("Embargo - no service"));
+    assert.equal(result.rate.available, false);
+    assert.equal(rateCalls().length, 0);
+  });
+
+  test("serviceability: an invalid saved pincode is refused before any Delhivery call", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    const row = await one("SELECT shipping_address FROM orders WHERE id=$1", [order.id]);
+    const bad = { ...row.shipping_address, postal_code: "5000" };
+    await pool.query("UPDATE orders SET shipping_address=$2 WHERE id=$1", [order.id, JSON.stringify(bad)]);
+    calls.length = 0;
+    await assert.rejects(delhiveryService.checkOrderServiceability(order.id, bookingClient()), (e) => e.statusCode === 400 && /pincode/i.test(e.message));
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 400);
+    assert.equal(calls.length, 0);
+  });
+
+  test("serviceability: a Delhivery authentication failure is reported as a clear error, never as available", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    globalThis.fetch = async () => json({ detail: "Invalid token" }, 401);
+    await assert.rejects(
+      delhiveryService.checkOrderServiceability(order.id, bookingClient()),
+      (e) => e.statusCode === 502 && /token|authentication/i.test(e.message) && !/fake-test-token/.test(e.message),
+    );
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()));
+    assert.equal(await shipmentRows(order.id).then((r) => r.length), 0, "a refused booking attempt before reservation leaves no shipment");
+  });
+
+  test("serviceability: a rate API failure blocks the pre-booking check with its reason but never fakes a charge", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    for (const rate of [() => json({ detail: "boom" }, 500), () => json({ detail: "no" }, 403), () => { throw Object.assign(new Error("t"), { name: "AbortError" }); }, () => json([{ total_amount: 0 }])]) {
+      globalThis.fetch = delhiveryMock({ rate });
+      const result = await delhiveryService.checkOrderServiceability(order.id, bookingClient());
+      assert.equal(result.serviceable, true);
+      assert.equal(result.rate.available, false);
+      assert.equal(result.rate.amount, null);
+      assert.equal(result.ready_to_book, false);
+      assert.ok(result.blockers.length === 1 && result.blockers[0] === result.rate.reason);
+    }
+  });
+
+  test("serviceability and booking: a missing stored weight blocks both, with no manifest call", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    await pool.query("UPDATE orders SET package_weight_grams=NULL WHERE id=$1", [order.id]);
+    calls.length = 0;
+    const result = await delhiveryService.checkOrderServiceability(order.id, bookingClient());
+    assert.equal(result.ready_to_book, false);
+    assert.equal(result.package_weight_grams, null);
+    assert.ok(result.blockers.some((b) => /weight/i.test(b)));
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 400 && /weight/i.test(e.message));
+    assert.equal(manifestCalls(), 0);
+    assert.equal((await shipmentRows(order.id)).length, 0);
+  });
+
+  test("the manifest needs no package dimensions: none are sent and orders without dimensions book normally", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    await delhiveryService.createOrderShipment(order.id, bookingClient());
+    const sent = JSON.stringify(calls.find((c) => c.path === "/api/cmu/create.json").manifest);
+    assert.equal(/length|width|height|dimension/i.test(sent), false);
+  });
+
+  test("an order not placed with Delhivery Surface cannot be checked or booked", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    await pool.query("UPDATE orders SET shipping_service='DTDC_STANDARD' WHERE id=$1", [order.id]);
+    calls.length = 0;
+    await assert.rejects(delhiveryService.checkOrderServiceability(order.id, bookingClient()), (e) => e.statusCode === 409);
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 409);
+    assert.equal(calls.length, 0);
+    assert.equal((await shipmentRows(order.id)).length, 0);
+  });
+
+  test("concurrent booking requests create exactly one shipment and send one manifest", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    globalThis.fetch = delhiveryMock({
+      manifest: async (data) => {
+        await sleep(40);
+        return json({ success: true, packages: [{ status: "Success", waybill: (lastAwb = nextAwb()), refnum: data.shipments[0].order }] });
+      },
+    });
+    const results = await Promise.allSettled(Array.from({ length: 6 }, () => delhiveryService.createOrderShipment(order.id, bookingClient())));
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    for (const r of results.filter((x) => x.status === "rejected")) assert.equal(r.reason.statusCode, 409);
+    assert.equal(manifestCalls(), 1);
+    const rows = await shipmentRows(order.id);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].creation_status, "CREATED");
+    assert.equal(rows[0].awb, lastAwb);
+  });
+
+  test("a booking timeout becomes UNKNOWN, blocks blind retries, and is reconciled with the real waybill", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    const adminId = (await one("INSERT INTO admins (name, email, password_hash) VALUES ('A',$1,'x') RETURNING id", [`adm-${randomBytes(3).toString("hex")}@example.test`])).id;
+    globalThis.fetch = delhiveryMock({ manifest: () => { throw Object.assign(new Error("aborted"), { name: "AbortError" }); } });
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 504 && /did not confirm/i.test(e.message));
+    let row = (await shipmentRows(order.id))[0];
+    assert.equal(row.creation_status, "UNKNOWN");
+    assert.equal(row.awb, null);
+    // no automatic or manual re-booking until a person reconciles
+    globalThis.fetch = delhiveryMock();
+    calls.length = 0;
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 409);
+    assert.equal(manifestCalls(), 0);
+    const resolved = await delhiveryService.resolveUnknownOrderShipment(order.id, adminId, { awb: `WB${sfx}OK1`.toUpperCase(), reason: "Found in the Delhivery panel" });
+    assert.equal(resolved.creation_status, "CREATED");
+    row = (await shipmentRows(order.id))[0];
+    assert.equal(row.awb, `WB${sfx}OK1`.toUpperCase());
+  });
+
+  test("a refused booking can be retried safely, reusing the one shipment record", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    globalThis.fetch = delhiveryMock({ manifest: () => json({ success: false, rmk: "bad", packages: [{ status: "Fail", remarks: ["Invalid pickup location"] }] }) });
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 422 && /Invalid pickup location/.test(e.message));
+    assert.equal((await shipmentRows(order.id))[0].creation_status, "FAILED");
+    globalThis.fetch = delhiveryMock();
+    const shipment = await delhiveryService.createOrderShipment(order.id, bookingClient());
+    const rows = await shipmentRows(order.id);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].creation_status, "CREATED");
+    assert.equal(rows[0].awb, shipment.awb);
+    // and never overwritten afterwards
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 409);
+    assert.equal((await shipmentRows(order.id))[0].awb, shipment.awb);
+  });
+
+  test("if saving fails after Delhivery booked, the waybill is reported, parked as UNKNOWN and recoverable", async () => {
+    const repository = require("../../src/repositories/orderTrackingRepository");
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    const adminId = (await one("INSERT INTO admins (name, email, password_hash) VALUES ('A',$1,'x') RETURNING id", [`adm-${randomBytes(3).toString("hex")}@example.test`])).id;
+    const original = repository.finishShipmentCreation;
+    const originalError = console.error;
+    const logged = [];
+    console.error = (line) => logged.push(String(line));
+    repository.finishShipmentCreation = async () => { throw new Error("database unavailable"); };
+    let failure;
+    try {
+      await delhiveryService.createOrderShipment(order.id, bookingClient()).catch((error) => { failure = error; });
+    } finally {
+      repository.finishShipmentCreation = original;
+      console.error = originalError;
+    }
+    assert.ok(failure, "the admin is told it did not save");
+    assert.equal(failure.statusCode, 500);
+    assert.ok(failure.message.includes(lastAwb), "the waybill is in the message");
+    assert.match(failure.message, /do not book again/i);
+    assert.ok(logged.some((line) => line.includes("delhivery_booking_not_saved") && line.includes(lastAwb)));
+    assert.equal(logged.join("").includes("fake-test-token"), false);
+    const row = (await shipmentRows(order.id))[0];
+    assert.equal(row.creation_status, "UNKNOWN");
+    assert.ok(row.last_error.includes(lastAwb));
+    // no second manifest, and the waybill can be recorded through reconciliation
+    calls.length = 0;
+    await assert.rejects(delhiveryService.createOrderShipment(order.id, bookingClient()), (e) => e.statusCode === 409);
+    assert.equal(manifestCalls(), 0);
+    const recovered = await delhiveryService.resolveUnknownOrderShipment(order.id, adminId, { awb: lastAwb, reason: "Saved from the booking error message" });
+    assert.equal(recovered.creation_status, "CREATED");
+    assert.equal((await shipmentRows(order.id))[0].awb, lastAwb);
+  });
+
+  test("label download: a real PDF is validated and returned; every invalid response is refused and retryable", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    await assert.rejects(delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient()), (e) => e.statusCode === 404);
+    const { awb } = await delhiveryService.createOrderShipment(order.id, bookingClient());
+    const pdf = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(400, 0x20), Buffer.from("\n%%EOF\n")]);
+    const before = await one("SELECT creation_status, awb FROM order_shipments WHERE order_id=$1", [order.id]);
+    const labelFetch = (response, record = []) => async (url, options) => {
+      record.push({ url: String(url), options });
+      if (response instanceof Error) throw response;
+      return response();
+    };
+    const reply = (body, { status = 200, type = "application/pdf", headers = {} } = {}) =>
+      () => new Response(body, { status, headers: { ...(type ? { "content-type": type } : {}), ...headers } });
+
+    const record = [];
+    const good = await delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient(), { fetchImpl: labelFetch(reply(pdf), record) });
+    assert.equal(good.bytes.subarray(0, 5).toString("latin1"), "%PDF-");
+    assert.equal(good.bytes.length, pdf.length);
+    assert.equal(good.filename, `delhivery-label-${awb}.pdf`);
+    assert.equal(record[0].url, "https://bucket.s3.amazonaws.com/label.pdf");
+    assert.equal(record[0].options.redirect, "manual");
+    // S3 may call a PDF generic binary; the signature still has to be right
+    const generic = await delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient(), { fetchImpl: labelFetch(reply(pdf, { type: "binary/octet-stream" })) });
+    assert.equal(generic.bytes.length, pdf.length);
+
+    const refused = [
+      ["HTML error page", reply("<html>denied</html>".padEnd(300, " "), { type: "text/html" }), 502],
+      ["JSON error", reply(JSON.stringify({ message: "expired" }).padEnd(300, " "), { type: "application/json" }), 502],
+      ["not a PDF despite a generic type", reply(Buffer.alloc(400, 0x41), { type: "application/octet-stream" }), 502],
+      ["empty body", reply("", { type: "application/pdf" }), 502],
+      ["truncated", reply("%PDF-", { type: "application/pdf" }), 502],
+      ["expired link (403)", reply("denied", { status: 403, type: "application/xml" }), 502],
+      ["redirect", reply(null, { status: 302, type: null, headers: { location: "https://evil.example/x.pdf" } }), 502],
+      ["oversized", reply(pdf, { headers: { "content-length": String(50 * 1024 * 1024) } }), 502],
+      ["network failure", new TypeError("fetch failed"), 502],
+      ["timeout", Object.assign(new Error("aborted"), { name: "AbortError" }), 504],
+    ];
+    for (const [name, response, status] of refused) {
+      await assert.rejects(
+        delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient(), { fetchImpl: labelFetch(response) }),
+        (e) => e.statusCode === status && !/amazonaws|X-Amz|Signature/i.test(e.message),
+        name,
+      );
+    }
+    // nothing about the shipment changed, and the same download works on retry
+    assert.deepEqual(await one("SELECT creation_status, awb FROM order_shipments WHERE order_id=$1", [order.id]), before);
+    const retry = await delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient(), { fetchImpl: labelFetch(reply(pdf)) });
+    assert.equal(retry.bytes.length, pdf.length);
+    // Delhivery returning no label link at all is also a clear error, not a fake label
+    globalThis.fetch = async () => json({ packages_found: 0, packages: [] });
+    await assert.rejects(delhiveryService.getOrderShippingLabelPdf(order.id, bookingClient(), { fetchImpl: labelFetch(reply(pdf)) }), (e) => e.statusCode === 502);
+  });
+
+  test("booking does not ship the order or send a shipped email; tracking finds the AWB and ships it once, deduplicated", async () => {
+    const { order } = await placedOrder();
+    await markPaid(order.id);
+    const { awb } = await delhiveryService.createOrderShipment(order.id, bookingClient());
+    // AWB generated and manifest booked -> still not shipped, nothing emailed
+    assert.equal(await orderStatusOf(order.id), "CONFIRMED");
+    assert.equal((await one("SELECT COUNT(*)::int n FROM email_notifications WHERE order_id=$1 AND template_key='ORDER_SHIPPED'", [order.id])).n, 0);
+    const history = await one("SELECT COUNT(*)::int n FROM order_status_history WHERE order_id=$1 AND status='SHIPPED'", [order.id]);
+    assert.equal(history.n, 0);
+
+    const scan = {
+      Shipment: { AWB: awb, Status: { Status: "In Transit", StatusType: "UD", StatusDateTime: "2026-12-10T10:01:00" } },
+    };
+    const first = await delhiveryService.processScanPush(scan);
+    assert.equal(first.quarantined, false, "Scan Push identifies the shipment by the stored AWB");
+    assert.equal(first.order_status, "SHIPPED");
+    assert.equal(await orderStatusOf(order.id), "SHIPPED");
+    const replay = await delhiveryService.processScanPush(scan);
+    assert.equal(replay.duplicate, true);
+    assert.equal((await one("SELECT COUNT(*)::int n FROM shipment_tracking_events WHERE order_id=$1", [order.id])).n, 1);
+    assert.equal((await one("SELECT COUNT(*)::int n FROM email_notifications WHERE order_id=$1 AND template_key='ORDER_SHIPPED'", [order.id])).n, 1);
+  });
 }

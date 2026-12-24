@@ -14,7 +14,11 @@ let notificationJobRunning = false;
 let server;
 
 async function startServer() {
-  await storageService.ensureUploadRoot();
+  // Production never creates the upload directory itself: it must already be
+  // provisioned on persistent disk (see deploy/DEPLOYMENT.md).
+  await storageService.verifyUploadStorage({
+    requireExisting: env.nodeEnv === "production",
+  });
   server = app.listen(env.port, () => {
     console.info(`Shringar General Store API listening on port ${env.port}.`);
   });
@@ -50,27 +54,51 @@ startServer().catch((error) => {
   console.error("Unable to initialize the configured image storage directory.", {
     errorCode: error.code || "FILESYSTEM_FAILURE",
   });
-  process.exitCode = 1;
+  process.exit(1);
 });
 
+// Graceful shutdown: stop the timers, stop accepting connections, let running
+// requests and the current background job finish, then close PostgreSQL. A
+// deadline (below PM2's kill_timeout) guarantees the process exits.
+const SHUTDOWN_DEADLINE_MS = 10_000;
+let shuttingDown = false;
+
 function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.info(`${signal} received; shutting down API.`);
   clearInterval(reservationCleanupTimer);
   clearInterval(notificationTimer);
-  if (!server) return;
-  server.close(async (error) => {
+  const deadline = setTimeout(() => {
+    console.error("Graceful shutdown timed out; exiting.");
+    process.exit(1);
+  }, SHUTDOWN_DEADLINE_MS);
+  deadline.unref();
+
+  const finish = async (serverError) => {
+    // Wait (bounded by the deadline) for a queue or cleanup run already in flight.
+    while (expirationJobRunning || notificationJobRunning) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    let failed = Boolean(serverError);
+    if (serverError) console.error("Failed to close HTTP server.", serverError.message);
     try {
       await pool.end();
     } catch (poolError) {
+      failed = true;
       console.error("Failed to close PostgreSQL pool.", poolError.message);
-      process.exitCode = 1;
     }
+    process.exit(failed ? 1 : 0);
+  };
 
-    if (error) {
-      console.error("Failed to close HTTP server.", error.message);
-      process.exitCode = 1;
-    }
+  if (!server) {
+    finish();
+    return;
+  }
+  server.close((error) => {
+    finish(error);
   });
+  server.closeIdleConnections?.();
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));

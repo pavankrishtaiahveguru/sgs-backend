@@ -453,3 +453,36 @@ test("validates product search queries", () => {
     false,
   );
 });
+
+const shippingBase = {
+  name: "Gold Bangle",
+  sku: "BNG01",
+  category_id: categoryId,
+  price: 999,
+  stock: 3,
+  weight: 20,
+  weight_unit: "g",
+};
+
+test("product weight is required but package dimensions are optional", () => {
+  assert.equal(createProductSchema.safeParse(shippingBase).success, true);
+  assert.equal(
+    createProductSchema.safeParse({ ...shippingBase, package_length_cm: "", package_width_cm: null }).success,
+    true,
+  );
+  const { weight, ...noWeight } = shippingBase;
+  assert.equal(createProductSchema.safeParse(noWeight).success, false);
+  assert.equal(createProductSchema.safeParse({ ...shippingBase, weight: 0 }).success, false);
+});
+
+test("package dimensions must be positive numbers", () => {
+  const full = { package_length_cm: 10, package_width_cm: 5, package_height_cm: 2 };
+  assert.equal(createProductSchema.safeParse({ ...shippingBase, ...full }).success, true);
+  for (const bad of [0, -3, "abc"]) {
+    assert.equal(
+      createProductSchema.safeParse({ ...shippingBase, ...full, package_width_cm: bad }).success,
+      false,
+      `width ${bad} should be rejected`,
+    );
+  }
+});

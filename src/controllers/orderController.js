@@ -20,7 +20,14 @@ async function loadAdminDetail(orderId) {
   return { ...order, ...tracking };
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function assertOrderId(id) {
+  // A malformed id would otherwise reach PostgreSQL and surface as a 500.
+  if (!UUID_PATTERN.test(String(id))) throw new AppError("Invalid order ID.", 400);
+}
+
 const getById = asyncHandler(async (request, response) => {
+  assertOrderId(request.params.id);
   const order = await loadAdminDetail(request.params.id);
   if (!order) throw new AppError("Order not found.", 404);
   success(response, "Order fetched successfully.", { order });
@@ -29,6 +36,7 @@ const getById = asyncHandler(async (request, response) => {
 const MANUAL_DELIVERY_STATUSES = ["SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"];
 
 const updateStatus = asyncHandler(async (request, response) => {
+  assertOrderId(request.params.id);
   if (request.body.delivery_event !== undefined) {
     if (request.body.delivery_event !== "DELIVERY_FAILED") {
       throw new AppError("Unsupported delivery event.", 400);
@@ -39,10 +47,18 @@ const updateStatus = asyncHandler(async (request, response) => {
     if (failureReason.length < 5 || failureReason.length > 500) {
       throw new AppError("Provide a reason between 5 and 500 characters.", 400);
     }
+    const attemptKey = request.body.attempt_key;
+    if (
+      attemptKey !== undefined &&
+      !(typeof attemptKey === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(attemptKey))
+    ) {
+      throw new AppError("Invalid attempt key.", 400);
+    }
     const failed = await orderRepository.recordRapidoDeliveryFailed(
       request.params.id,
       request.admin.id,
       failureReason,
+      attemptKey,
     );
     if (!failed) throw new AppError("Order not found.", 404);
     return success(response, "Failed delivery recorded.", { order: failed });

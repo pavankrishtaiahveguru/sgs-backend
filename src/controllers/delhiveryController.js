@@ -34,6 +34,18 @@ const getLabel = asyncHandler(async (request, response) => {
   success(response, "Shipping label fetched.", { label });
 });
 
+const downloadLabel = asyncHandler(async (request, response) => {
+  const { bytes, filename } = await delhiveryService.getOrderShippingLabelPdf(request.params.id);
+  response.set({
+    "Content-Type": "application/pdf",
+    "Content-Disposition": `attachment; filename="${filename}"`,
+    "Content-Length": String(bytes.length),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  response.status(200).send(bytes);
+});
+
 const createPickupRequest = asyncHandler(async (request, response) => {
   const pickup = await delhiveryService.requestPickup({
     pickupDate: request.body.pickup_date,
@@ -101,6 +113,7 @@ module.exports = {
   createShipment,
   resolveUnknownShipment,
   getLabel,
+  downloadLabel,
   createPickupRequest,
   listPickupRequests,
   resolvePickupRequest,

@@ -50,6 +50,44 @@ async function ensureUploadRoot() {
   return uploadRoot;
 }
 
+// Startup check for a long-running host. With requireExisting (production) the
+// directory must already exist, so an unmounted or mistyped persistent path
+// stops the process instead of silently creating files on the wrong disk. It
+// then proves the process can create, read and delete a file there.
+async function verifyUploadStorage({ requireExisting = false } = {}) {
+  const uploadRoot = getUploadRoot();
+  try {
+    if (requireExisting) {
+      const stats = await fs.stat(uploadRoot);
+      if (!stats.isDirectory()) throw Object.assign(new Error("not a directory"), { code: "ENOTDIR" });
+    } else {
+      await fs.mkdir(uploadRoot, { recursive: true, mode: 0o750 });
+    }
+    const probe = path.join(uploadRoot, `.write-test-${randomUUID()}`);
+    const payload = randomUUID();
+    await fs.writeFile(probe, payload, { flag: "wx", mode: 0o600 });
+    try {
+      if ((await fs.readFile(probe, "utf8")) !== payload) {
+        throw Object.assign(new Error("read mismatch"), { code: "EIO" });
+      }
+    } finally {
+      await fs.unlink(probe);
+    }
+  } catch (error) {
+    console.error("Configured image storage directory is unavailable.", {
+      errorCode: error.code || "FILESYSTEM_FAILURE",
+      requireExisting,
+    });
+    throw new AppError(
+      requireExisting
+        ? "The configured UPLOAD_DIR must exist and be readable and writable by the API process."
+        : "Configured image storage directory is not writable.",
+      503,
+    );
+  }
+  return uploadRoot;
+}
+
 async function uploadImage({ folder, entityId, file, validate = validateImageFile }) {
   if (!UPLOAD_FOLDERS.has(folder) || !UUID_PATTERN.test(entityId || "")) {
     throw new AppError("Invalid image storage location.", 400);
@@ -232,6 +270,7 @@ function reportCleanupFailure(operation, error) {
 
 module.exports = {
   ensureUploadRoot,
+  verifyUploadStorage,
   reportCleanupFailure,
   uploadCategoryImage,
   deleteCategoryImage,

@@ -26,6 +26,7 @@ router.post("/:id/shipping/serviceability", delhiveryController.checkServiceabil
 router.post("/:id/shipping/shipments", delhiveryController.createShipment);
 router.patch("/:id/shipping/resolve-unknown", delhiveryController.resolveUnknownShipment);
 router.get("/:id/shipping/label", delhiveryController.getLabel);
+router.get("/:id/shipping/label/download", delhiveryController.downloadLabel);
 router.post("/:id/shipping/tracking/refresh", delhiveryController.refreshTracking);
 router.post("/:id/dtdc/serviceability", dtdcController.checkServiceability);
 router.post("/:id/dtdc/shipments", dtdcController.createShipment);
