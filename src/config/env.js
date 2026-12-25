@@ -32,6 +32,15 @@ const env = {
     process.env.DATABASE_POOL_MAX ||
       (process.env.VERCEL ? 2 : 10),
   ),
+  // Connections kept open once created, and how long any extra ones may idle.
+  // Opening a connection costs far more than a query, so a long-running server
+  // keeps a few. Serverless (Vercel) instances are frozen between requests and
+  // must not hold connections, so their behaviour is unchanged.
+  databasePoolMin: process.env.VERCEL ? 0 : 4,
+  databaseIdleTimeoutMs: process.env.VERCEL ? 30_000 : 300_000,
+  // Every connection is replaced once it is this old, including the kept ones
+  // (0 = no limit).
+  databaseMaxLifetimeSeconds: process.env.VERCEL ? 0 : 300,
   jwtSecret: process.env.JWT_SECRET,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN,
   cookieSecure: process.env.COOKIE_SECURE === "true",

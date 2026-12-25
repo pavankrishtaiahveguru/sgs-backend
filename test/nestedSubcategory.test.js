@@ -341,7 +341,8 @@ test("product creation validates the nested subcategory belongs to the subcatego
     getNestedSubcategory: async (_id, subcategoryId) =>
       subcategoryId === ID.sub ? { id: ID.nested } : null,
     getProductBySlug: async () => null,
-    getProductBySku: async () => null,
+    getProductSkuOwner: async () => null,
+    getVariantSkuOwner: async () => null,
     createProductWithChildren: async (fields) => {
       created = fields;
       return fields;
@@ -387,7 +388,8 @@ test("moving a product to another subcategory clears its nested assignment", asy
     getCategory: async () => ({ id: ID.category }),
     getSubcategory: async () => ({ id: ID.otherSub }),
     getNestedSubcategory: async () => null,
-    getProductBySku: async () => null,
+    getProductSkuOwner: async () => null,
+    getVariantSkuOwner: async () => null,
     updateProduct: async (_id, fields) => {
       updatedFields = fields;
       return { ...existing, ...fields };
