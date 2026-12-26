@@ -18,6 +18,8 @@ const guestIdentitySchema = z.object({
     .max(120)
     .regex(/^[\p{L}\p{M}][\p{L}\p{M} .'-]*$/u),
   mobile: z.string().trim().regex(/^\+91[6-9]\d{9}$/),
+  // Optional: order emails and tracking by one-time code need it.
+  email: z.string().trim().toLowerCase().max(254).email("Enter a valid email address.").optional(),
 });
 
 const guestAddressSchema = z.object({

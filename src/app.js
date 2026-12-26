@@ -40,6 +40,7 @@ const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
 const adminCouponRoutes = require("./routes/adminCouponRoutes");
 const maintenanceGuard = require("./middlewares/maintenanceMiddleware");
 const maintenanceRoutes = require("./routes/maintenanceRoutes");
+const trackOrderRoutes = require("./routes/trackOrderRoutes");
 const adminMaintenanceRoutes = require("./routes/adminMaintenanceRoutes");
 const { notFound, errorHandler } = require("./middlewares/errorMiddleware");
 
@@ -177,6 +178,7 @@ app.get("/health", healthHandler);
 // /api/internal/** (notification cron), /api/health, /api/maintenance, /uploads.
 const STOREFRONT_PREFIXES = [
   "/api/returns",
+  "/api/track",
   "/api/auth", "/auth",
   "/api/guest", "/guest",
   "/api/customer", "/customer",
@@ -191,6 +193,7 @@ app.use(STOREFRONT_PREFIXES, maintenanceGuard);
 app.use("/api/maintenance", maintenanceRoutes);
 
 app.use("/api/returns", returnRoutes);
+app.use("/api/track", trackOrderRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/auth", authRoutes);
 app.use("/api/guest", guestRoutes);

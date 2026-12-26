@@ -733,6 +733,7 @@ async function createGuestOrder(input) {
       userId: null,
       guestName: input.guest.name,
       guestMobile: input.guest.mobile,
+      guestEmail: input.guest.email || null,
       guestAccessTokenHash: createHash("sha256").update(accessToken).digest("hex"),
     },
     input,
@@ -912,7 +913,8 @@ async function createCheckoutOrder(actor, input) {
         guestName: actor.guestName || null,
         guestMobile: actor.guestMobile || null,
         isGuestOrder,
-        address: quote.address,
+        // Orders have no guest email column; it is kept with the delivery details.
+        address: actor.guestEmail ? { ...quote.address, guest_email: actor.guestEmail } : quote.address,
         subtotal: quote.subtotal,
         discount: quote.discount,
         shipping: quote.shipping,

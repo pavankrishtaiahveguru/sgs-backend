@@ -123,7 +123,8 @@ function kick() {
 
 async function customerEmailForOrder(orderId, client) {
   const { rows } = await client.query(
-    `SELECT u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = $1`,
+    `SELECT COALESCE(u.email, o.shipping_address->>'guest_email') AS email
+     FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.id = $1`,
     [orderId],
   );
   return rows[0]?.email || null;
@@ -377,6 +378,7 @@ async function loadContext(row) {
     );
     const order = rows[0];
     if (order) {
+      ctx.order_id = orderId;
       ctx.customer_name = order.customer_name || undefined;
       ctx.order_date = new Date(order.created_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
       ctx.total = inr(order.total_amount);

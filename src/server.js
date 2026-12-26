@@ -19,7 +19,9 @@ async function startServer() {
   await storageService.verifyUploadStorage({
     requireExisting: env.nodeEnv === "production",
   });
-  server = app.listen(env.port, () => {
+  // HOST is optional. Set HOST=127.0.0.1 behind a local reverse proxy so the
+  // API port is not reachable from the network.
+  server = app.listen(env.port, process.env.HOST || undefined, () => {
     console.info(`Shringar General Store API listening on port ${env.port}.`);
   });
   reservationCleanupTimer = setInterval(async () => {

@@ -2,6 +2,7 @@ const asyncHandler = require("../utils/asyncHandler");
 const { success } = require("../utils/apiResponse");
 const authService = require("../services/authService");
 const { env } = require("../config/env");
+const { clearTrackingCookies } = require("../utils/trackingCookie");
 
 const cookieOptions = {
   httpOnly: true,
@@ -35,8 +36,9 @@ const verifyOtp = asyncHandler(async (request, response) => {
 
 const login = sendOtp;
 
-const logout = (_request, response) => {
+const logout = (request, response) => {
   response.clearCookie("sgs_auth_token", cookieOptions);
+  clearTrackingCookies(request, response);
   success(response, "Customer logged out successfully.");
 };
 

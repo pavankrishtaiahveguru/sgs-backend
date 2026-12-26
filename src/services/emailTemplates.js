@@ -235,12 +235,22 @@ function frontendBase() {
   return (env.frontendUrls[0] || "").replace(/\/+$/, "");
 }
 
-function ctaFor(kind) {
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function ctaFor(kind, ctx = {}) {
   const base = frontendBase();
   if (!base) return null;
   switch (kind) {
     case "order":
-      return { label: "View your order", url: `${base}/account` };
+      // Opens that one order's tracking page. The id is only an address: the page
+      // shows nothing until the visitor is signed in as the owner or enters a code
+      // sent to the email on the order.
+      return {
+        label: "View your order",
+        url: UUID.test(ctx.order_id || "")
+          ? `${base}/track-order/${ctx.order_id}${ctx.order_number ? `?order=${encodeURIComponent(ctx.order_number)}` : ""}`
+          : `${base}/track-order`,
+      };
     case "request":
       return { label: "View request", url: `${base}/account?section=returns` };
     case "shop":
@@ -387,7 +397,7 @@ function render(key, ctx = {}) {
     ? [ctx.note, ctx.instructions].filter(present)
     : [ctx.instructions].filter(present);
   const items = def.items && Array.isArray(ctx.items) ? ctx.items.filter((i) => present(i?.name)) : [];
-  const cta = def.cta ? ctaFor(def.cta) : null;
+  const cta = def.cta ? ctaFor(def.cta, ctx) : null;
 
   const html = layout({
     subject,

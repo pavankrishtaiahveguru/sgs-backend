@@ -1,3 +1,4 @@
+const { clearTrackingCookies } = require("../utils/trackingCookie");
 const asyncHandler = require("../utils/asyncHandler");
 const { success } = require("../utils/apiResponse");
 const orderService = require("../services/orderService");
@@ -14,6 +15,7 @@ const createOrder = asyncHandler(async (request, response) => {
 
 const logout = asyncHandler(async (request, response) => {
   await orderService.revokeGuestOrderAccessTokens(request.body.tokens);
+  clearTrackingCookies(request, response);
   success(response, "Guest session ended.");
 });
 

@@ -69,7 +69,8 @@ async function verifyOtp({ email, otp, purpose }) {
     await client.query("BEGIN");
     transactionOpen = true;
     const record = await otpRepository.findLatestPending(email, purpose, client);
-    if (!record) {
+    // A code sent for order tracking does not sign anyone in.
+    if (!record || record.payload?.scope === "order_tracking") {
       throw new AppError("The OTP is invalid. Please request a new code.", 400);
     }
     if (new Date(record.expires_at).getTime() <= Date.now()) {

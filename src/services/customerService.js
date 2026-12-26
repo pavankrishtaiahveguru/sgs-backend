@@ -59,6 +59,10 @@ async function deleteAddress(addressId, userId) {
 }
 
 async function getOwnOrder(userId, orderId) {
+  // A malformed id is simply not an order; without this PostgreSQL rejects the cast.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
+    throw new AppError("Order not found.", 404);
+  }
   const order = await orderRepository.getOrderById(orderId, userId);
   if (!order) throw new AppError("Order not found.", 404);
   const tracking = await orderTrackingRepository.getTrackingDetails(orderId);
